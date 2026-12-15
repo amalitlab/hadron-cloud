@@ -11,6 +11,8 @@ through Resend, with no dependency on the hadron-server container, Docker, Postg
 | Filesystems | the root filesystem and the one holding `/var/lib/postgresql` (`DISK_ALERT_PATHS`); a path on an already checked mount is skipped |
 | Mail | one at each level per filesystem; a jump past both mails both; re-armed when use falls 3 points under the threshold |
 | Content | "alpha", the mount point and percentages only |
+| Missing path | a path in `DISK_ALERT_PATHS` that does not exist fails the unit (that filesystem would be unwatched) while the others are still checked |
+| Duplicates | each send carries one `Idempotency-Key`, reused by curl's retries, so a lost answer does not mail twice |
 | Failure | a send that fails fails the unit (`journalctl -u disk-alert.service`) and is retried on the next run |
 | Key | `/etc/disk-alert/resend.env`, root-owned, mode 600 or 400, on alpha only: `RESEND_API_KEY` (send-only), `MAIL_FROM`, `MAIL_TO`. Passed to curl on stdin; never printed, logged or committed. The script refuses a key file that is not root-owned 600/400. |
 
@@ -36,4 +38,4 @@ untouched. `--dry-run` prints what it would send and needs no key. Do the test r
 | `test-disk-alert.sh` | not installed; run `bash test-disk-alert.sh` (stubs `df`, `curl`, `stat`) |
 
 Install (Hugo, under the register row): copy the three files, create the key file (mode 600, root), `systemctl daemon-reload`,
-`systemctl enable --now disk-alert.timer`, then the one lowered-threshold run. State lives in `/var/lib/disk-alert/state`.
+`systemctl enable --now disk-alert.timer`, then the one lowered-threshold run. State lives in `/run/disk-alert/state` (tmpfs, so a full disk cannot break it; one repeat mail after a reboot if the disk is still over a threshold).

@@ -11,7 +11,9 @@
 #   does not exist is skipped with a note.
 # - ONE email at 80% used (warning) and ONE at 90% (urgent) per filesystem, to the recipient in the key file.
 #   The mail carries the host name "alpha", the mount point and percentages only: no content, no paths below the mount.
-# - State (/var/lib/disk-alert/state, one file per mount) remembers the level already mailed, so a disk that stays
+# - State (/run/disk-alert/state, one file per mount) lives on tmpfs, NOT on a watched disk: on a 100% full root
+#   filesystem a state write would fail and every run would mail again. It is written only when the level changes.
+#   Cost: after a reboot with the disk still over a threshold, one repeat mail. It remembers the level already mailed, so a disk that stays
 #   at 85% mails once, not every 5 minutes. A level is re-armed when use falls 3 points under its threshold.
 #   A run that finds a jump (below 80% straight to 91%) mails BOTH levels, warning first.
 # - A mail that fails to send exits non-zero (the unit fails; see `journalctl -u disk-alert.service`) and leaves
@@ -30,7 +32,7 @@ set -euo pipefail
 WARN=${DISK_ALERT_WARN:-80}
 URGENT=${DISK_ALERT_URGENT:-90}
 PATHS=${DISK_ALERT_PATHS:-"/ /var/lib/postgresql"}
-STATE_DIR=${DISK_ALERT_STATE_DIR:-/var/lib/disk-alert/state}
+STATE_DIR=${DISK_ALERT_STATE_DIR:-/run/disk-alert/state}
 ENV_FILE=${DISK_ALERT_ENV_FILE:-/etc/disk-alert/resend.env}
 HOST=alpha
 REARM_MARGIN=3
@@ -64,14 +66,17 @@ fi
 
 # send LEVEL MOUNT PCT THRESHOLD: one Resend email. Only the HTTP status is ever logged.
 send() {
-  local level=$1 mount=$2 pct=$3 limit=$4 subject text code
+  local level=$1 mount=$2 pct=$3 limit=$4 subject text code idem
   subject="[alpha] disk ${pct}% used on ${mount} (${level})"
   text="alpha: ${mount} is ${pct}% used; ${level} threshold ${limit}%."
   if [ "$DRY" = 1 ]; then echo "would-send: $subject"; return 0; fi
+  # One Idempotency-Key per send, reused by curl's retries: Resend drops a repeat whose first answer was lost.
+  idem="disk-alert-${HOST}-${mount//[^A-Za-z0-9]/_}-${level}-${pct}-$(date -u +%s)"
   code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 20 --retry 2 --retry-delay 3 -K - \
     https://api.resend.com/emails <<CURL
 header = "Authorization: Bearer ${RESEND_API_KEY}"
 header = "Content-Type: application/json"
+header = "Idempotency-Key: ${idem}"
 data = "{\"from\":\"${MAIL_FROM//\"/\\\"}\",\"to\":[\"${MAIL_TO//\"/\\\"}\"],\"subject\":\"${subject}\",\"text\":\"${text}\"}"
 CURL
   ) || { echo "send failed (curl error) for $level on $mount" >&2; return 1; }
@@ -81,7 +86,8 @@ CURL
 rc=0
 declare -A seen=()
 for p in $PATHS; do
-  if [ ! -e "$p" ]; then echo "skipped: $p does not exist"; continue; fi
+  # A path that is not there means a filesystem nobody watches: say so loudly (the unit fails), keep checking the others.
+  if [ ! -e "$p" ]; then echo "missing: $p does not exist, so its filesystem is NOT watched" >&2; rc=1; continue; fi
   read -r pct mount < <(df -P "$p" | awk 'NR==2 {gsub("%","",$5); print $5, $6}')
   [[ ${pct:-} =~ ^[0-9]+$ ]] || { echo "could not read the use of $p" >&2; rc=1; continue; }
   [ -z "${seen[$mount]:-}" ] || continue
@@ -101,7 +107,9 @@ for p in $PATHS; do
     if [ "$ok" = 1 ] && [ "$level" -ge 2 ]; then send urgent "$mount" "$pct" "$URGENT" && new=2 || ok=0; fi
     [ "$ok" = 1 ] || rc=1
   fi
-  [ "$OVERRIDE" = 1 ] || [ "$DRY" = 1 ] || printf '%s\n' "$new" > "$state"
+  if [ "$OVERRIDE" != 1 ] && [ "$DRY" != 1 ] && [ "$new" != "$(cat "$state" 2>/dev/null || echo 0)" ]; then
+    printf '%s\n' "$new" > "$state" || { echo "could not write the state for $mount" >&2; rc=1; }
+  fi
   echo "checked: $mount ${pct}% (level $level, mailed $new)"
 done
 exit "$rc"

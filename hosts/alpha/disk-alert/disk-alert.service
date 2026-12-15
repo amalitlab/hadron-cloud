@@ -10,7 +10,9 @@ Type=oneshot
 ExecStart=/usr/local/sbin/disk-alert.sh
 Nice=10
 IOSchedulingClass=idle
-StateDirectory=disk-alert
+# State goes to /run (tmpfs), never to the watched disk; kept across runs while the host is up.
+RuntimeDirectory=disk-alert
+RuntimeDirectoryPreserve=yes
 # Read-only view of the system apart from its own state; reads /etc/disk-alert/resend.env.
 ProtectSystem=strict
 ProtectHome=true

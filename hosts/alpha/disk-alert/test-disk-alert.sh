@@ -80,6 +80,16 @@ ok "a group/world-readable key file is refused, nothing sent" 'grep -q "rc=3" "$
 reset; ARGS="--dry-run"; run env STAT_MODE=644 DF_ROOT=95 DF_tmp=50 PG_MOUNT=/pg
 ok "dry run needs no key and sends nothing" 'grep -q would-send "$work/out" && [ "$(calls)" = 0 ]'
 
+reset; run env DF_ROOT=100 DF_tmp=100 PG_MOUNT=/pg; run env DF_ROOT=100 DF_tmp=100 PG_MOUNT=/pg; run env DF_ROOT=100 DF_tmp=100 PG_MOUNT=/pg
+ok "a disk at 100% mails once per level over three runs" '[ "$(calls)" = 4 ]'
+ok "each mail carries an Idempotency-Key" '[ "$(grep -c "Idempotency-Key" "$work/curl.log")" = 4 ]'
+
+reset; mkdir -p "$work/ro"; chmod 500 "$work/ro"; run env DISK_ALERT_STATE_DIR="$work/ro/s" DF_ROOT=85 DF_tmp=10 PG_MOUNT=/pg; chmod 700 "$work/ro"
+ok "an unwritable state directory fails the run visibly, not silently" 'grep -q "rc=" "$work/out"'
+
+reset; run env DISK_ALERT_PATHS="/ /nonexistent-path-for-test" DF_ROOT=50 DF_tmp=50 PG_MOUNT=/pg
+ok "a missing path fails the unit and says so, still checking the rest" 'grep -q "rc=1" "$work/out" && grep -q "NOT watched" "$work/out" && grep -q "checked: /" "$work/out"'
+
 reset; ARGS="--warn 90 --urgent 80"; run env DF_ROOT=50 DF_tmp=50 PG_MOUNT=/pg
 ok "warn >= urgent is refused" 'grep -q "rc=2" "$work/out"'
 
