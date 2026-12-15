@@ -16,6 +16,10 @@ through Resend, with no dependency on the hadron-server container, Docker, Postg
 | Failure | a send that fails fails the unit (`journalctl -u disk-alert.service`) and is retried on the next run |
 | Key | `/etc/disk-alert/resend.env`, root-owned, mode 600 or 400, on alpha only: `RESEND_API_KEY` (send-only), `MAIL_FROM`, `MAIL_TO`. Passed to curl on stdin; never printed, logged or committed. The script refuses a key file that is not root-owned 600/400. |
 
+## When the mail path itself is broken
+
+A send that Resend refuses (a revoked key, an outage) fails the unit; nothing else tells anyone. Check it with `systemctl is-failed disk-alert.service` and `journalctl -u disk-alert.service`, and after any key change run `disk-alert.sh --dry-run` then the granted test run. A heartbeat or `OnFailure=` notice would need a second outside channel and is not part of this build (blind review of 0a62981e, P2 2).
+
 ## Works with the container stopped (design)
 
 The unit orders after `network-online.target` only. The script uses `df`, `awk` and `curl`, reads a local file and calls

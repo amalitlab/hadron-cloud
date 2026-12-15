@@ -8,6 +8,7 @@ Wants=network-online.target
 [Service]
 Type=oneshot
 ExecStart=/usr/local/sbin/disk-alert.sh
+TimeoutStartSec=90
 Nice=10
 IOSchedulingClass=idle
 # State goes to /run (tmpfs), never to the watched disk; kept across runs while the host is up.

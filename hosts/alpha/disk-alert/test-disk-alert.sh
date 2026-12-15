@@ -72,7 +72,7 @@ ok "...and the next run retries it" '[ "$(calls)" = 2 ]'
 
 reset; run env DF_ROOT=85 DF_tmp=50 PG_MOUNT=/pg
 ok "the key never appears in output" '! grep -q SECRET123 "$work/out"'
-ok "the mail carries percentages only" '! grep -qi "postgres\|/var/lib" "$work/curl.log" || true'
+ok "the mail carries percentages only" '! grep -qi "postgres\|/var/lib" "$work/curl.log"'
 
 reset; run env STAT_MODE=644 DF_ROOT=85 DF_tmp=50 PG_MOUNT=/pg
 ok "a group/world-readable key file is refused, nothing sent" 'grep -q "rc=3" "$work/out" && [ "$(calls)" = 0 ]'
@@ -84,11 +84,30 @@ reset; run env DF_ROOT=100 DF_tmp=100 PG_MOUNT=/pg; run env DF_ROOT=100 DF_tmp=1
 ok "a disk at 100% mails once per level over three runs" '[ "$(calls)" = 4 ]'
 ok "each mail carries an Idempotency-Key" '[ "$(grep -c "Idempotency-Key" "$work/curl.log")" = 4 ]'
 
-reset; mkdir -p "$work/ro"; chmod 500 "$work/ro"; run env DISK_ALERT_STATE_DIR="$work/ro/s" DF_ROOT=85 DF_tmp=10 PG_MOUNT=/pg; chmod 700 "$work/ro"
+reset; run env DISK_ALERT_STATE_DIR=/dev/null/s DF_ROOT=85 DF_tmp=10 PG_MOUNT=/pg
 ok "an unwritable state directory fails the run visibly, not silently" 'grep -q "rc=" "$work/out"'
 
 reset; run env DISK_ALERT_PATHS="/ /nonexistent-path-for-test" DF_ROOT=50 DF_tmp=50 PG_MOUNT=/pg
 ok "a missing path fails the unit and says so, still checking the rest" 'grep -q "rc=1" "$work/out" && grep -q "NOT watched" "$work/out" && grep -q "checked: /" "$work/out"'
+
+reset; cat > "$work/env" <<'ENVF'
+RESEND_API_KEY=re_SECRET123
+MAIL_FROM="al\\pha \"x\" <a@example.test>"
+MAIL_TO=me@example.test
+ENVF
+run env DF_ROOT=85 DF_tmp=10 PG_MOUNT=/pg
+cat > "$work/payload.py" <<'PY'
+import sys, re, json
+line = [l for l in open(sys.argv[1]).read().splitlines() if l.startswith("data = ")][0]
+cfg = re.sub(r"\\(.)", lambda m: {"t": "\t", "n": "\n", "r": "\r", "v": "\v"}.get(m.group(1), m.group(1)), line[len('data = "'):-1])
+body = json.loads(cfg)
+assert body["from"] == 'al\\pha "x" <a@example.test>', body
+PY
+ok "a MAIL_FROM with a quote and a backslash still yields a parseable JSON payload" 'python3 "$work/payload.py" "$work/curl.log"'
+printf 'RESEND_API_KEY=re_SECRET123\nMAIL_FROM="alpha <a@example.test>"\nMAIL_TO=me@example.test\n' > "$work/env"
+
+reset; ARGS="--warn 090 --urgent 095"; run env DF_ROOT=92 DF_tmp=10 PG_MOUNT=/pg
+ok "thresholds with leading zeros are read as decimal" '[ "$(calls)" = 1 ] && ! grep -q "rc=" "$work/out"'
 
 reset; ARGS="--warn 90 --urgent 80"; run env DF_ROOT=50 DF_tmp=50 PG_MOUNT=/pg
 ok "warn >= urgent is refused" 'grep -q "rc=2" "$work/out"'

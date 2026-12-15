@@ -51,6 +51,7 @@ done
 for v in "$WARN" "$URGENT"; do
   [[ $v =~ ^[0-9]{1,3}$ ]] || { echo "threshold must be a whole number, got a different value" >&2; exit 2; }
 done
+WARN=$((10#$WARN)); URGENT=$((10#$URGENT))   # "090" is ninety, not an octal error
 [ "$WARN" -lt "$URGENT" ] || { echo "warning threshold must be below the urgent one" >&2; exit 2; }
 
 if [ "$DRY" != 1 ]; then
@@ -64,6 +65,13 @@ if [ "$DRY" != 1 ]; then
 fi
 [ "$OVERRIDE" = 1 ] || mkdir -p "$STATE_DIR"
 
+# json_escape: the JSON string body for a value (backslash, quote and control characters), so no field can break the payload.
+json_escape() {
+  local s=$1
+  s=${s//\\/\\\\}; s=${s//\"/\\\"}; s=${s//$'\n'/\\n}; s=${s//$'\r'/\\r}; s=${s//$'\t'/\\t}
+  printf '%s' "$s"
+}
+
 # send LEVEL MOUNT PCT THRESHOLD: one Resend email. Only the HTTP status is ever logged.
 send() {
   local level=$1 mount=$2 pct=$3 limit=$4 subject text code idem
@@ -72,12 +80,16 @@ send() {
   if [ "$DRY" = 1 ]; then echo "would-send: $subject"; return 0; fi
   # One Idempotency-Key per send, reused by curl's retries: Resend drops a repeat whose first answer was lost.
   idem="disk-alert-${HOST}-${mount//[^A-Za-z0-9]/_}-${level}-${pct}-$(date -u +%s)"
+  # The config file's own quoting needs the JSON's backslashes and quotes escaped once more.
+  local j_from j_to j_subject j_text
+  j_from=$(json_escape "$(json_escape "$MAIL_FROM")"); j_to=$(json_escape "$(json_escape "$MAIL_TO")")
+  j_subject=$(json_escape "$(json_escape "$subject")"); j_text=$(json_escape "$(json_escape "$text")")
   code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 20 --retry 2 --retry-delay 3 -K - \
     https://api.resend.com/emails <<CURL
 header = "Authorization: Bearer ${RESEND_API_KEY}"
 header = "Content-Type: application/json"
 header = "Idempotency-Key: ${idem}"
-data = "{\"from\":\"${MAIL_FROM//\"/\\\"}\",\"to\":[\"${MAIL_TO//\"/\\\"}\"],\"subject\":\"${subject}\",\"text\":\"${text}\"}"
+data = "{\"from\":\"${j_from}\",\"to\":[\"${j_to}\"],\"subject\":\"${j_subject}\",\"text\":\"${j_text}\"}"
 CURL
   ) || { echo "send failed (curl error) for $level on $mount" >&2; return 1; }
   case $code in 2??) echo "sent: $level $mount ${pct}%" ;; *) echo "send failed (HTTP $code) for $level on $mount" >&2; return 1 ;; esac
@@ -88,7 +100,7 @@ declare -A seen=()
 for p in $PATHS; do
   # A path that is not there means a filesystem nobody watches: say so loudly (the unit fails), keep checking the others.
   if [ ! -e "$p" ]; then echo "missing: $p does not exist, so its filesystem is NOT watched" >&2; rc=1; continue; fi
-  read -r pct mount < <(df -P "$p" | awk 'NR==2 {gsub("%","",$5); print $5, $6}')
+  read -r pct mount < <(df -P "$p" | awk 'NR==2 {gsub("%","",$5); m=$6; for (i=7;i<=NF;i++) m=m " " $i; print $5, m}') || true
   [[ ${pct:-} =~ ^[0-9]+$ ]] || { echo "could not read the use of $p" >&2; rc=1; continue; }
   [ -z "${seen[$mount]:-}" ] || continue
   seen[$mount]=1
