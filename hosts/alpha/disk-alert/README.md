@@ -18,7 +18,7 @@ through Resend, with no dependency on the hadron-server container, Docker, Postg
 
 ## When the mail path itself is broken: a known limit
 
-**If Resend refuses the mail (a revoked key, an outage), the unit fails and nobody is told.** The alert has no second route in this build. Hugo signed this limit off for it (team chat #184938); the follow-up that closes it is could not add label: 'team-eden' not found (a Netdata alert on the unit's failed state).
+**If Resend refuses the mail (a revoked key, an outage), the unit fails and nobody is told.** The alert has no second route in this build. Hugo signed this limit off for it (team chat #184938); the follow-up that closes it is https://github.com/hadron-memory/hadron-cloud/issues/24 (a Netdata alert on the unit's failed state).
 
 Until then, look for it yourself: `systemctl is-failed disk-alert.service` and `journalctl -u disk-alert.service`. After any key change run `disk-alert.sh --dry-run`, then the granted test run.
 
