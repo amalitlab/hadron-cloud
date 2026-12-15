@@ -109,6 +109,24 @@ printf 'RESEND_API_KEY=re_SECRET123\nMAIL_FROM="alpha <a@example.test>"\nMAIL_TO
 reset; ARGS="--warn 090 --urgent 095"; run env DF_ROOT=92 DF_tmp=10 PG_MOUNT=/pg
 ok "thresholds with leading zeros are read as decimal" '[ "$(calls)" = 1 ] && ! grep -q "rc=" "$work/out"'
 
+# the warning's progress is saved before the urgent send: a run killed during the urgent send does not re-mail the warning
+reset; cat > "$work/bin/curl2" <<'S'
+#!/usr/bin/env bash
+cat >> "$CURL_LOG"; echo "-- call" >> "$CURL_LOG"
+n=$(grep -c -- '-- call' "$CURL_LOG"); [ "$n" -ge 2 ] && kill -KILL "$(ps -o ppid= -p $PPID | tr -d ' ')"
+printf 202
+S
+chmod +x "$work/bin/curl2"; cp "$work/bin/curl" "$work/bin/curl.real"; cp "$work/bin/curl2" "$work/bin/curl"
+run env DF_ROOT=95 DF_tmp=10 PG_MOUNT=/pg
+cp "$work/bin/curl.real" "$work/bin/curl"
+ok "state records the warning even though the run died during the urgent send" '[ "$(cat "$work/state/_root" 2>/dev/null || cat "$work/state/"* | head -1)" = 1 ]'
+: > "$work/curl.log"; run env DF_ROOT=95 DF_tmp=10 PG_MOUNT=/pg
+ok "the next run sends only the urgent mail" '[ "$(calls)" = 1 ] && grep -q "(urgent)" "$work/curl.log"'
+
+# an override run leaves PRE-EXISTING state untouched
+reset; mkdir -p "$work/state"; echo 1 > "$work/state/_root"; ARGS="--warn 5 --urgent 10"; run env DF_ROOT=95 DF_tmp=10 PG_MOUNT=/pg
+ok "override run does not rewrite existing state" '[ "$(cat "$work/state/_root")" = 1 ]'
+
 reset; ARGS="--warn 90 --urgent 80"; run env DF_ROOT=50 DF_tmp=50 PG_MOUNT=/pg
 ok "warn >= urgent is refused" 'grep -q "rc=2" "$work/out"'
 

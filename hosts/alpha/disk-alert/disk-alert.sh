@@ -113,15 +113,19 @@ for p in $PATHS; do
   if [ "$last" = 2 ] && [ "$pct" -lt $((URGENT - REARM_MARGIN)) ]; then last=1; fi
   if [ "$last" = 1 ] && [ "$pct" -lt $((WARN - REARM_MARGIN)) ]; then last=0; fi
   new=$last
+  # Progress is saved after EACH successful send, so a run cut short (the unit deadline, a kill) never re-mails a level
+  # it already mailed. The state changes only when the level does.
+  save() {
+    [ "$OVERRIDE" != 1 ] && [ "$DRY" != 1 ] && [ "$1" != "$(cat "$state" 2>/dev/null || echo 0)" ] || return 0
+    printf '%s\n' "$1" > "$state" || { echo "could not write the state for $mount" >&2; rc=1; }
+  }
   if [ "$level" -gt "$last" ]; then
     ok=1
-    if [ "$last" -lt 1 ] && [ "$level" -ge 1 ]; then send warning "$mount" "$pct" "$WARN" && new=1 || ok=0; fi
-    if [ "$ok" = 1 ] && [ "$level" -ge 2 ]; then send urgent "$mount" "$pct" "$URGENT" && new=2 || ok=0; fi
+    if [ "$last" -lt 1 ] && [ "$level" -ge 1 ]; then if send warning "$mount" "$pct" "$WARN"; then new=1; save 1; else ok=0; fi; fi
+    if [ "$ok" = 1 ] && [ "$level" -ge 2 ]; then if send urgent "$mount" "$pct" "$URGENT"; then new=2; save 2; else ok=0; fi; fi
     [ "$ok" = 1 ] || rc=1
   fi
-  if [ "$OVERRIDE" != 1 ] && [ "$DRY" != 1 ] && [ "$new" != "$(cat "$state" 2>/dev/null || echo 0)" ]; then
-    printf '%s\n' "$new" > "$state" || { echo "could not write the state for $mount" >&2; rc=1; }
-  fi
+  save "$new"
   echo "checked: $mount ${pct}% (level $level, mailed $new)"
 done
 exit "$rc"

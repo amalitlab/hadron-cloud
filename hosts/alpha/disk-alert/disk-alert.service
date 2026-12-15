@@ -8,7 +8,8 @@ Wants=network-online.target
 [Service]
 Type=oneshot
 ExecStart=/usr/local/sbin/disk-alert.sh
-TimeoutStartSec=90
+# Worst case: 2 filesystems x 2 levels x (3 curl attempts of 20 s + 6 s of retry delay) = 264 s; progress is saved after each send.
+TimeoutStartSec=300
 Nice=10
 IOSchedulingClass=idle
 # State goes to /run (tmpfs), never to the watched disk; kept across runs while the host is up.
