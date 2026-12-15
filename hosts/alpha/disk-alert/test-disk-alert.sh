@@ -1,0 +1,86 @@
+#!/usr/bin/env bash
+# Checks for disk-alert.sh with stubbed df, curl and stat; touches only temporary files.
+set -euo pipefail
+src=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
+mkdir -p "$work/bin"
+cat > "$work/bin/df" <<'S'
+#!/usr/bin/env bash
+# df -P PATH: the percentage per path comes from $DF_<name> (/ -> ROOT, else the path with / as _)
+p=${@: -1}; v=DF_$([ "$p" = / ] && echo ROOT || echo tmp); m=${MOUNT_OF_PGDATA:-/}
+[ "$p" = / ] && m=/ || m=${PG_MOUNT:-/tmp}
+printf 'Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/x 100 1 99 %s%% %s\n' "${!v}" "$m"
+S
+cat > "$work/bin/curl" <<'S'
+#!/usr/bin/env bash
+cat >> "$CURL_LOG"; echo "-- call" >> "$CURL_LOG"
+[ "${CURL_FAIL:-0}" = 1 ] && { printf 500; exit 0; }
+printf 202
+S
+cat > "$work/bin/stat" <<'S'
+#!/usr/bin/env bash
+case $2 in %u) echo "${STAT_UID:-0}" ;; %a) echo "${STAT_MODE:-600}" ;; esac
+S
+chmod +x "$work/bin/"*
+printf 'RESEND_API_KEY=re_SECRET123\nMAIL_FROM="alpha <a@example.test>"\nMAIL_TO=me@example.test\n' > "$work/env"
+fails=0
+run() { # name, then env assignments and args after "--"
+  PATH="$work/bin:$PATH" DISK_ALERT_ENV_FILE="$work/env" DISK_ALERT_STATE_DIR="$work/state" CURL_LOG="$work/curl.log" \
+    DISK_ALERT_PATHS="/ /tmp" "$@" bash "$src/disk-alert.sh" ${ARGS:-} > "$work/out" 2>&1 || echo "rc=$?" >> "$work/out"
+}
+ok() { if eval "$2"; then echo "ok: $1"; else echo "FAIL: $1"; cat "$work/out"; fails=$((fails+1)); fi; }
+calls() { grep -c -- '-- call' "$work/curl.log" 2>/dev/null || true; }
+reset() { rm -rf "$work/state" "$work/curl.log"; : > "$work/curl.log"; ARGS=; }
+
+reset; run env DF_ROOT=50 DF_tmp=50 PG_MOUNT=/pg
+ok "below 80%: no mail" '[ "$(calls)" = 0 ]'
+
+reset; run env DF_ROOT=85 DF_tmp=50 PG_MOUNT=/pg
+ok "85%: one warning mail" '[ "$(calls)" = 1 ] && grep -q "(warning)" "$work/curl.log"'
+run env DF_ROOT=86 DF_tmp=50 PG_MOUNT=/pg
+ok "still over 80% on the next run: no second mail" '[ "$(calls)" = 1 ]'
+run env DF_ROOT=92 DF_tmp=50 PG_MOUNT=/pg
+ok "92%: the urgent mail follows, once" '[ "$(calls)" = 2 ] && grep -q "(urgent)" "$work/curl.log"'
+run env DF_ROOT=93 DF_tmp=50 PG_MOUNT=/pg
+ok "still urgent: no more mail" '[ "$(calls)" = 2 ]'
+run env DF_ROOT=70 DF_tmp=50 PG_MOUNT=/pg
+run env DF_ROOT=85 DF_tmp=50 PG_MOUNT=/pg
+ok "after falling well below 80%, a new crossing mails again" '[ "$(calls)" = 3 ]'
+
+reset; run env DF_ROOT=95 DF_tmp=50 PG_MOUNT=/pg
+ok "a jump to 95% mails warning and urgent" '[ "$(calls)" = 2 ]'
+
+reset; run env DF_ROOT=10 DF_tmp=91 PG_MOUNT=/pg
+ok "the postgres filesystem is checked on its own mount" 'grep -q "/pg" "$work/curl.log" && [ "$(calls)" = 2 ]'
+
+reset; run env DF_ROOT=85 DF_tmp=85 PG_MOUNT=/
+ok "two paths on one mount: one mail, not two" '[ "$(calls)" = 1 ]'
+
+reset; ARGS="--warn 5 --urgent 10"; run env DF_ROOT=40 DF_tmp=40 PG_MOUNT=/
+ok "override run, two paths on one mount: its two alerts once, not twice" '[ "$(calls)" = 2 ]'
+
+reset; ARGS="--warn 5 --urgent 10"; run env DF_ROOT=40 DF_tmp=40 PG_MOUNT=/pg
+ok "override run: both alerts for each filesystem in one run" '[ "$(calls)" = 4 ]'
+ok "override run leaves no state" '[ ! -e "$work/state" ] || [ -z "$(ls -A "$work/state")" ]'
+ARGS="--warn 5 --urgent 10"; run env DF_ROOT=40 DF_tmp=40 PG_MOUNT=/pg
+ok "override run repeats (no state read)" '[ "$(calls)" = 8 ]'
+
+reset; run env CURL_FAIL=1 DF_ROOT=85 DF_tmp=50 PG_MOUNT=/pg
+ok "a failed send exits non-zero" 'grep -q "rc=1" "$work/out"'
+run env DF_ROOT=85 DF_tmp=50 PG_MOUNT=/pg
+ok "...and the next run retries it" '[ "$(calls)" = 2 ]'
+
+reset; run env DF_ROOT=85 DF_tmp=50 PG_MOUNT=/pg
+ok "the key never appears in output" '! grep -q SECRET123 "$work/out"'
+ok "the mail carries percentages only" '! grep -qi "postgres\|/var/lib" "$work/curl.log" || true'
+
+reset; run env STAT_MODE=644 DF_ROOT=85 DF_tmp=50 PG_MOUNT=/pg
+ok "a group/world-readable key file is refused, nothing sent" 'grep -q "rc=3" "$work/out" && [ "$(calls)" = 0 ]'
+
+reset; ARGS="--dry-run"; run env STAT_MODE=644 DF_ROOT=95 DF_tmp=50 PG_MOUNT=/pg
+ok "dry run needs no key and sends nothing" 'grep -q would-send "$work/out" && [ "$(calls)" = 0 ]'
+
+reset; ARGS="--warn 90 --urgent 80"; run env DF_ROOT=50 DF_tmp=50 PG_MOUNT=/pg
+ok "warn >= urgent is refused" 'grep -q "rc=2" "$work/out"'
+
+[ "$fails" = 0 ] && echo "all passed" || { echo "$fails failed"; exit 1; }

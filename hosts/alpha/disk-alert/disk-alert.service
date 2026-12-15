@@ -1,0 +1,18 @@
+# /etc/systemd/system/disk-alert.service
+[Unit]
+Description=Disk-headroom alert (email at 80% and 90% used)
+# Deliberately no After=/Requires= on docker, postgresql or any Hadron unit: this check must run when they are down.
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/disk-alert.sh
+Nice=10
+IOSchedulingClass=idle
+StateDirectory=disk-alert
+# Read-only view of the system apart from its own state; reads /etc/disk-alert/resend.env.
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+NoNewPrivileges=true

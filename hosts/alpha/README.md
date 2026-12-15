@@ -38,6 +38,7 @@ endpoint on `127.0.0.1:8222`.
 - `nats/` — `/etc/nats/nats-server.conf` + systemd drop-in
 - `redis/` — systemd drop-in + the managed `bind` line
 - `backup/` — hourly Postgres dump script, service, timer
+- `disk-alert/` — host-level disk-headroom alert (script + systemd timer; emails at 80% and 90% used, hadron-server#1973)
 - `container-logs/` — the json-file size limit applied to the Komodo deployments on 2026-11-07 and the containers left without it that day; `hadron-server` uses journald instead (`hadron-server-journald.md`)
 - `komodo/` — Komodo resources-as-code (Procedures etc.), applied to the
   live Komodo instance via a `ResourceSync` (`alpha-procedures-sync`)
