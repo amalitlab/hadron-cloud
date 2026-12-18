@@ -19,7 +19,7 @@
 set -euo pipefail
 
 BACKUP_DIR=${PG_BACKUP_DIR:-/root/backup}
-DATABASES=(hadron)
+DATABASES=(hadron hadrontool_gmail hadrontool_google_cal hadrontool_google_drive hadrontool_ms_exchange hadrontool_slack hadrontool_telegram hadrontool_webfetch)
 RETENTION_HOURS=8    # 2026-11-30 Holger: local 8 h (was 12 h since 2026-11-07); off-site tiers are the longer history
 HOST=alpha
 BUCKET="hetzner:baragaun-alpha-backups"
