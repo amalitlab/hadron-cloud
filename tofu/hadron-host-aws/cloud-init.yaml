@@ -1,0 +1,103 @@
+#cloud-config
+# Bootstrap for a Hadron host on AWS EC2 (Debian 13 "trixie", default user
+# `admin`). Rendered by templatefile() in main.tf with the variables
+# `hostname` and `swap_size_gib`, so a literal dollar-brace in this file must
+# be doubled ($$ before the brace).
+#
+# What it sets up:
+# - hostname, sshd hardening, swap, unattended security upgrades, ufw
+# - Docker CE from download.docker.com with json-file log rotation
+#
+# Unlike tofu/hadron-host (Hetzner), this host runs NO Postgres, Redis,
+# MongoDB or NATS: the database is RDS, and hadron-server and hadron-portal
+# run as Docker containers.
+
+hostname: ${hostname}
+preserve_hostname: false
+manage_etc_hosts: true
+
+package_update: true
+package_upgrade: true
+
+packages:
+  - ca-certificates
+  - curl
+  - gnupg
+  - git
+  - htop
+  - jq
+  - ufw
+  - unattended-upgrades
+
+write_files:
+  # sshd reads the first value it finds for each keyword, and Debian's
+  # sshd_config includes sshd_config.d/*.conf in name order before its own
+  # settings, so 10- wins over cloud-init's 50-cloud-init.conf.
+  - path: /etc/ssh/sshd_config.d/10-hardening.conf
+    permissions: "0644"
+    content: |
+      PermitRootLogin no
+      PasswordAuthentication no
+      KbdInteractiveAuthentication no
+  - path: /etc/sysctl.d/60-swap.conf
+    permissions: "0644"
+    content: |
+      vm.swappiness=10
+  - path: /etc/apt/apt.conf.d/20auto-upgrades
+    permissions: "0644"
+    content: |
+      APT::Periodic::Update-Package-Lists "1";
+      APT::Periodic::Unattended-Upgrade "1";
+  # Read by dockerd on its first start, so containers get log rotation
+  # from the beginning.
+  - path: /etc/docker/daemon.json
+    permissions: "0644"
+    content: |
+      {
+        "log-driver": "json-file",
+        "log-opts": {
+          "max-size": "20m",
+          "max-file": "5"
+        }
+      }
+
+runcmd:
+  # sshd hardening
+  - systemctl reload ssh
+  # Swap
+  - |
+    if [ ! -f /swapfile ]; then
+      fallocate -l ${swap_size_gib}G /swapfile
+      chmod 600 /swapfile
+      mkswap /swapfile
+    fi
+    swapon --show=NAME --noheadings | grep -qx /swapfile || swapon /swapfile
+    grep -q '^/swapfile ' /etc/fstab || echo '/swapfile none swap sw 0 0' >> /etc/fstab
+  - sysctl --system
+  # Unattended upgrades
+  - systemctl enable --now unattended-upgrades
+  # ufw. Ports that Docker publishes bypass ufw (Docker writes its own
+  # iptables rules), so the EC2 security group is the outer gate.
+  - ufw default deny incoming
+  - ufw default allow outgoing
+  - ufw allow 22/tcp
+  - ufw allow 80/tcp
+  - ufw allow 443/tcp
+  - ufw --force enable
+  # Docker CE
+  - install -m 0755 -d /etc/apt/keyrings
+  - curl -fsSL https://download.docker.com/linux/debian/gpg -o /etc/apt/keyrings/docker.asc
+  - chmod a+r /etc/apt/keyrings/docker.asc
+  - echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/debian trixie stable" > /etc/apt/sources.list.d/docker.list
+  - apt-get update
+  - DEBIAN_FRONTEND=noninteractive apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+  - systemctl enable --now docker
+  - usermod -aG docker admin
+
+# Reboot once at the end if the package upgrade asked for it (e.g. a new
+# kernel).
+power_state:
+  mode: reboot
+  message: "cloud-init: rebooting for upgraded packages"
+  timeout: 30
+  condition: test -f /var/run/reboot-required

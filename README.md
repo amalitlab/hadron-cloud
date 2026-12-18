@@ -8,6 +8,7 @@ Infrastructure artifacts for the Hadron Memory platform
 | Path | What |
 |---|---|
 | `tofu/hadron-host/` | [OpenTofu](https://opentofu.org/) project that stands up a Hadron host on Hetzner Cloud (server, firewall, Cloudflare DNS, cloud-init bootstrap). |
+| `tofu/hadron-host-aws/` | OpenTofu project that stands up a single Hadron host on AWS EC2 in an existing VPC (security group, instance, Elastic IP, optional RDS ingress rule and Cloudflare DNS, cloud-init bootstrap with Docker); the database is RDS PostgreSQL. |
 | `hosts/alpha/` | Artifacts and runbook for the existing production host `alpha` (Hetzner ccx23, Debian 13, `5.78.186.49`). |
 | `hosts/alpha/nats/` | NATS server config + systemd drop-in (bare metal, apt). |
 | `hosts/alpha/redis/` | Redis config notes + systemd drop-in (bare metal, apt). |
