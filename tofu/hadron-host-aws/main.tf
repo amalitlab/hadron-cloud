@@ -129,6 +129,9 @@ resource "aws_instance" "host" {
   metadata_options {
     http_endpoint = "enabled"
     http_tokens   = "required" # IMDSv2 only
+    # One hop: a container on the host cannot reach the instance profile's
+    # credentials through the metadata service (some AMIs default to 2).
+    http_put_response_hop_limit = 1
   }
 
   tags = {
@@ -193,5 +196,14 @@ resource "cloudflare_record" "host" {
       condition     = var.cloudflare_api_token != null
       error_message = "cloudflare_zone_id is set but cloudflare_api_token is not (export TF_VAR_cloudflare_api_token)."
     }
+  }
+}
+
+# A proxied origin that stays open to the whole internet can be reached
+# directly, around the proxy's protections. Warn (checks never block).
+check "proxied_origin_open" {
+  assert {
+    condition     = !(var.cloudflare_zone_id != null && var.cloudflare_proxied && contains(var.web_cidrs, "0.0.0.0/0"))
+    error_message = "DNS is proxied through Cloudflare but web_cidrs allows 0.0.0.0/0: the host is reachable directly. Restrict web_cidrs to Cloudflare's IPv4 ranges (https://www.cloudflare.com/ips-v4)."
   }
 }
