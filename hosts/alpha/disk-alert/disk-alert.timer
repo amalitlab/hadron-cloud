@@ -1,0 +1,12 @@
+# /etc/systemd/system/disk-alert.timer
+[Unit]
+Description=Run disk-alert every 5 minutes
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=5min
+RandomizedDelaySec=30
+Persistent=false
+
+[Install]
+WantedBy=timers.target
