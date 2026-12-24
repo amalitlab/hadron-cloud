@@ -9,3 +9,12 @@ Type=oneshot
 ExecStart=/usr/local/sbin/pg-backup.sh
 Nice=10
 IOSchedulingClass=idle
+# Backstop (#19): a oneshot has no start limit by default, so a stuck run
+# could hold the hourly slot for hours. The timer starts runs at :15-:25; a
+# run started at :25 is stopped by :10 and gone by about :11:30, before the
+# next start window. The script's own bounds end a stalled step first.
+TimeoutStartSec=45min
+# SIGTERM reaches every process of the run (KillMode=control-group); the
+# script's EXIT trap (staging cleanup, local prune with a 1 min listing bound)
+# finishes within this, before SIGKILL.
+TimeoutStopSec=90s

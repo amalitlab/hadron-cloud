@@ -1,7 +1,7 @@
 # Postgres backups on alpha
 
-**Hourly** `pg_dump -Fc` of each database in `DATABASES` (currently
-`hadron`) plus `pg_dumpall --globals-only` (roles), written to
+**Hourly** `pg_dump -Fc` of each database in `DATABASES` (`hadron` and the seven tool databases;
+see the script) plus `pg_dumpall --globals-only` (roles), written to
 `/root/backup/` with the `<db>-alpha-YYYY-MM-DD-HHMM` UTC naming
 convention, then uploaded offsite to **Hetzner Object Storage**.
 
@@ -23,11 +23,22 @@ The two are complementary (PITR + portable logical dumps), not either/or.
 | Offsite weekly | `hetzner:baragaun-alpha-backups/weekly/` | 90 days | bucket lifecycle rule |
 
 - **Local prune guard.** A local dump or globals file older than `RETENTION_HOURS` is deleted only when the `hourly/` listing has an object of the same name and size. If the listing fails, every aged file is kept. Empty files are removed. The prune runs from the EXIT trap, so it also runs after a failed dump or upload.
-- **Off-site.** The script never deletes off-site objects; the bucket's lifecycle rules expire them. Each run uploads with `rclone copy --max-age 3h`, so a missed upload heals on the next run, but an old local file is never re-uploaded. The first run of each UTC day copies that run's files server-side to `daily/`, and on Sundays to `weekly/`.
+- **Off-site.** The script never deletes off-site objects; the bucket's lifecycle rules expire them. Each run first uploads with `rclone copy --max-age 3h` (this run's files and a missed hour or two), then a **catch-up** copies local files 3-48 h old that `hourly/` lacks, bounded to 12 min a run, so an outage longer than 3 h heals over the next runs (#12). A file older than 48 h is never re-uploaded: its `hourly/` copy may have expired (3 d). The first run of each UTC day copies that run's files server-side to `daily/`, and on Sundays to `weekly/`.
+- **Stale alert.** A final-named local file older than `RETENTION_HOURS` + 2 h has no off-site copy of the same size (the prune would have removed it). Each run logs `stale-local: <file>` for it and fails the unit, so it shows in `journalctl` and on the host manager's health pass until an operator acts.
 - **Why 8 hours.** On 2026-11-07 dumps were 1.4 GB each and two days of hourly dumps held 59 GB, so local retention went from two days to 12 hours (Holger, 2026-11-07). On 2026-11-30 the root disk reached 87%, and Holger cut it to 8 hours (option B of team chat #159825). The off-site tiers are the longer history, so local copies only cover the most recent few hours.
 - **Operator flags.** `PG_BACKUP_PRUNE_ONLY=1` skips the dump and upload; `PG_BACKUP_PRUNE_DRY=1` prints `would-prune:` instead of deleting. `PG_BACKUP_DIR` overrides `/root/backup`.
 
-> **Not staged (finding, 2026-11-07).** The live script writes each dump and the globals file **directly to its final name**. The `.partial` staging, the publish-by-hard-link and the same-minute overwrite refusal from #8 are not in the script running on alpha, so a dump that fails or is interrupted leaves a truncated file under a final name, and the next run's `rclone copy` may upload it. `pg_restore -l` still checks each dump, and a failure fails the unit. `test-pg-backup.sh` encodes #8's behavior and fails against this script; it is the acceptance test for restoring the staging.
+## Staging, bounds and cut-short runs
+
+- **Staging (#8, restored by #12).** Every dump and the globals file are written to a hidden `.<name>.partial.XXXXXX` file, checked (`pg_restore -l` for dumps) and hard-linked to the final name only after every producer succeeded, globals first. An existing final name is never overwritten. `.partial` files never match the upload filters; the run's own are removed on exit, and one left by a SIGKILL is removed once older than `RETENTION_HOURS`.
+- **Bounds (#19).** Every rclone call carries `--timeout 2m --contimeout 30s --retries 2 --low-level-retries 5` and a wall-clock limit (`timeout`, SIGKILL 30 s later): upload 15 min, catch-up 12 min, each listing 1 min, each promote copy 3 min. The unit's `TimeoutStartSec=45min` is the backstop: the timer starts runs at :15-:25, so a stopped run is gone before the next start window. Worst case of the bounded steps is about 39 min plus the dumps (about 2 min).
+- **A step hits its bound.** The run fails (exit 124), the EXIT trap prunes as usual, and this run's files stay local under their final names for the next run's upload or catch-up.
+- **The backstop fires.** systemd sends SIGTERM to every process of the run; the script exits 143 after its EXIT trap (staging removed, prune with its 1 min listing bound, inside `TimeoutStopSec=90s`). Killed during a dump, nothing gets a final name.
+- **A promote cut short** leaves part of that day's files in `daily/`/`weekly/`; later runs that day skip it (accepted limit).
+- **A cut-short upload** may leave incomplete multipart parts in the bucket unless the bucket has an abort-incomplete-multipart rule (not checked; #27).
+- **Not changed here:** `IOSchedulingClass=idle`; whether it causes the slow uploads is #27.
+
+`test-pg-backup.sh` covers each case above against a fake bucket.
 
 Hetzner's nightly **server snapshots** (enabled separately) also capture
 `/root/backup` at daily granularity. The offsite leg here adds hourly
@@ -126,12 +137,7 @@ columns (same caveat as `hadron-server`'s `db:dev-from-prod`).
 - **No failure alerting.** A failing run is only visible in `journalctl`.
   Cheapest fix: a healthchecks.io dead-man's-switch pinged at the end of
   `pg-backup.sh` (and `OnFailure=` on the unit).
-- **Existing final-named files need an operator audit before installation.**
-  This change cannot identify or repair a partial file written by the old
-  script. The next `rclone copy` still considers all matching final names.
-  Inspect existing dumps with `pg_restore -l` and investigate missing or
-  suspicious globals; quarantine suspect files before a new upload. The TOC
-  check is not a full restore test. No such audit is performed by this PR.
+- **Before installing over the old script:** the old script wrote final names directly, so a final-named file it left from an interrupted run may be truncated, and the catch-up would now upload it (up to 48 h old). Check existing files with `pg_restore -l` and quarantine suspect ones first.
 - **Disk headroom.** On 2026-11-07, two days of hourly dumps (1.4 GB each) held 59 GB with the root disk at 80%. That prompted the 12-hour local retention, cut to 8 hours on 2026-11-30 at 87%. The local set now grows only with dump size, about 8 × the dump size. The host manager's prod-health tick reports above 85%.
 - **MongoDB is not yet covered** (no `mongodump` timer).
 - **Host config** (Komodo/Traefik/certs under `/root/komodo/`) is not yet
