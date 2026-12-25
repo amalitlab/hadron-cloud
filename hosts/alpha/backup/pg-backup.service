@@ -15,6 +15,7 @@ IOSchedulingClass=idle
 # next start window. The script's own bounds end a stalled step first.
 TimeoutStartSec=45min
 # SIGTERM reaches every process of the run (KillMode=control-group); the
-# script's EXIT trap (staging cleanup, local prune with a 1 min listing bound)
-# finishes within this, before SIGKILL.
-TimeoutStopSec=90s
+# script's EXIT trap (staging cleanup, local prune with a 1 min listing bound
+# plus 30 s kill-after, about 90 s at worst) finishes within this, before
+# SIGKILL.
+TimeoutStopSec=120s
