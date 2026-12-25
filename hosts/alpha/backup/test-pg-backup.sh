@@ -45,8 +45,10 @@ cat > "$work/bin/rclone" <<'EOF'
 # pg-backup.sh makes: copy (local or remote source, --include, --min-age,
 # --max-age) and lsf (--include, --format sp). RCLONE_STALL names one kind of
 # call (main, catchup, promote, lsf-hourly, lsf-tier) that sleeps instead.
+# RCLONE_ARGS gets one line per call: the kind, then every argument.
 set -euo pipefail
 cmd=$1; shift
+args=("$@")
 pos=(); inc=(); min_age=; max_age=; fmt=
 while [ $# -gt 0 ]; do
   case $1 in
@@ -55,7 +57,8 @@ while [ $# -gt 0 ]; do
     --max-age) max_age=$2; shift 2 ;;
     --format) fmt=$2; shift 2 ;;
     --separator|--transfers|--checkers|--timeout|--contimeout|--retries|--low-level-retries) shift 2 ;;
-    --files-only) shift ;;
+    --stats) shift 2 ;;
+    --files-only|--stats-one-line|-v) shift ;;
     -*) echo "rclone stub: unknown flag $1" >&2; exit 2 ;;
     *) pos+=("$1"); shift ;;
   esac
@@ -70,6 +73,7 @@ else
   if [[ ${pos[0]} == */hourly* ]]; then kind=lsf-hourly; else kind=lsf-tier; fi
 fi
 echo "$kind" >> "$RCLONE_CALLS"
+echo "$kind ${args[*]}" >> "$RCLONE_ARGS"
 if [ "${RCLONE_STALL:-}" = "$kind" ]; then echo $$ > "$STALL_PIDFILE"; exec sleep 30; fi
 src=$(path "${pos[0]}")
 case $cmd in
@@ -115,13 +119,13 @@ prepare_case() {
   sed 's|^TS=\$(date -u -d "@\$NOW" +%Y-%m-%d-%H%M)$|TS=${TEST_TS:-$(date -u -d "@$NOW" +%Y-%m-%d-%H%M)}|' \
     "$source_dir/pg-backup.sh" > "$case_dir/pg-backup.sh"
   grep -q '^TS=\${TEST_TS' "$case_dir/pg-backup.sh" || { echo "test hook for TS did not apply" >&2; exit 1; }
-  : > "$case_dir/upload-manifest"; : > "$case_dir/catchup-manifest"; : > "$case_dir/rclone-calls"
+  : > "$case_dir/upload-manifest"; : > "$case_dir/catchup-manifest"; : > "$case_dir/rclone-calls"; : > "$case_dir/rclone-args"
 }
 
 env_args() {   # sets ENV_ARGS for one run
   ENV_ARGS=(PATH="$work/bin:$PATH" PG_BACKUP_DIR="$case_dir/backup" FAKE_BUCKET="$case_dir/bucket"
     UPLOAD_MANIFEST="$case_dir/upload-manifest" CATCHUP_MANIFEST="$case_dir/catchup-manifest"
-    RCLONE_CALLS="$case_dir/rclone-calls" STALL_PIDFILE="$case_dir/stall.pid" LN_LOG="$case_dir/ln-calls"
+    RCLONE_CALLS="$case_dir/rclone-calls" RCLONE_ARGS="$case_dir/rclone-args" STALL_PIDFILE="$case_dir/stall.pid" LN_LOG="$case_dir/ln-calls"
     PG_BACKUP_COPY_TIMEOUT="${COPY_T:-15m}" PG_BACKUP_CATCHUP_TIMEOUT="${CATCHUP_T:-12m}"
     PG_BACKUP_LIST_TIMEOUT="${LIST_T:-1m}" PG_BACKUP_PROMOTE_TIMEOUT="${PROMOTE_T:-3m}" PG_BACKUP_KILL_AFTER=1s)
 }
@@ -318,5 +322,23 @@ rc=0; PROMOTE_DROP=1 run_backup || rc=$?
 [[ $rc != 0 ]] || fail "short promote did not fail the run"
 grep -q "promote: daily/ holds $((n_files - 1)) of $n_files" "$case_dir/run.log" || fail "no short-promote line"
 ! grep -q '^promoted: ' "$case_dir/run.log" || fail "short promote printed promoted:"
+
+# 14. Upload log (#30): both upload copies carry the rate and -v flags; the
+#     listings and the promote carry none of them.
+prepare_case upload-log
+touch -d '100 hours ago' "$case_dir/backup/.pg-backup-staged-since"
+f="$case_dir/backup/hadron-alpha-old-5h.dump"; printf 'old\n' > "$f"; touch -d '5 hours ago' "$f"
+TEST_TS=2026-12-24-1415 run_backup || fail "upload-log run failed"
+for kind in main catchup; do
+  line=$(grep "^$kind " "$case_dir/rclone-args") || fail "no $kind call recorded"
+  [[ $(grep -c "^$kind " "$case_dir/rclone-args") == 1 ]] || fail "expected one $kind call"
+  [[ " $line " == *" --stats 1m "* ]] || fail "$kind call lacks --stats 1m: $line"
+  [[ " $line " == *" --stats-one-line "* ]] || fail "$kind call lacks --stats-one-line: $line"
+  [[ " $line " == *" -v "* ]] || fail "$kind call lacks -v: $line"
+done
+grep -q '^promote ' "$case_dir/rclone-args" || fail "no promote call recorded"
+grep -q '^lsf-' "$case_dir/rclone-args" || fail "no listing recorded"
+! grep -E '^(promote|lsf-[a-z]+) ' "$case_dir/rclone-args" | grep -qE -- ' (--stats|--stats-one-line|-v)( |$)' \
+  || fail "a listing or the promote got an upload log flag: $(grep -E '^(promote|lsf-)' "$case_dir/rclone-args")"
 
 echo 'pg-backup tests passed'
