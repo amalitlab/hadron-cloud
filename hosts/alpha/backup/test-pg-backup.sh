@@ -100,6 +100,10 @@ case $cmd in
 esac
 exit 0
 EOF
+# ln wrapper: records each publish link, so a copy in place of a hard link
+# (a kill mid-copy would leave a truncated final name) fails case 2.
+real_ln=$(command -v ln)
+printf '#!/usr/bin/env bash\n[ -n "${LN_LOG:-}" ] && echo "$*" >> "$LN_LOG"\nexec %s "$@"\n' "$real_ln" > "$work/bin/ln"
 chmod +x "$work/bin/"*
 
 n_files=$(( $(bash -c "$(grep '^DATABASES=' "$source_dir/pg-backup.sh"); echo \${#DATABASES[@]}") + 1 ))
@@ -117,7 +121,7 @@ prepare_case() {
 env_args() {   # sets ENV_ARGS for one run
   ENV_ARGS=(PATH="$work/bin:$PATH" PG_BACKUP_DIR="$case_dir/backup" FAKE_BUCKET="$case_dir/bucket"
     UPLOAD_MANIFEST="$case_dir/upload-manifest" CATCHUP_MANIFEST="$case_dir/catchup-manifest"
-    RCLONE_CALLS="$case_dir/rclone-calls" STALL_PIDFILE="$case_dir/stall.pid"
+    RCLONE_CALLS="$case_dir/rclone-calls" STALL_PIDFILE="$case_dir/stall.pid" LN_LOG="$case_dir/ln-calls"
     PG_BACKUP_COPY_TIMEOUT="${COPY_T:-15m}" PG_BACKUP_CATCHUP_TIMEOUT="${CATCHUP_T:-12m}"
     PG_BACKUP_LIST_TIMEOUT="${LIST_T:-1m}" PG_BACKUP_PROMOTE_TIMEOUT="${PROMOTE_T:-3m}" PG_BACKUP_KILL_AFTER=1s)
 }
@@ -161,6 +165,7 @@ TEST_TS=2026-12-24-1015 run_backup || fail "good run failed"
 [[ -f "$case_dir/backup/.hadron-alpha-old.dump.partial.dead" ]] || fail "fresh stray .partial was removed"
 [[ -z $(find "$case_dir/backup" -maxdepth 1 -name '.*.partial.*' ! -name '*.dead') ]] || fail "this run left a .partial"
 [[ $(count bucket/baragaun-alpha-backups/daily '*-alpha-*') == "$n_files" ]] || fail "daily/ not promoted"
+[[ $(grep -c '\.partial\.' "$case_dir/ln-calls" 2>/dev/null) == "$n_files" ]] || fail "final names not made by hard-linking the staged files"
 
 # 3. A same-minute invocation must not truncate a completed backup.
 dump=$(find "$case_dir/backup" -maxdepth 1 -name 'hadron-alpha-*.dump' -print -quit)
