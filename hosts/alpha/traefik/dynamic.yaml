@@ -1,0 +1,100 @@
+http:
+  routers:
+    hc:
+      rule: "Host(`srv.hadronmemory.com`)"
+      entryPoints:
+        - websecure
+      tls: {}
+      service: hadron-server
+    hcmcp:
+      rule: "Host(`mcp.hadronmemory.com`)"
+      entryPoints:
+        - websecure
+      tls: {}
+      service: hadron-server
+    hadron-portal:
+      rule: "Host(`hadronmemory.com`)"
+      entryPoints:
+        - websecure
+      tls: {}
+      service: hadron-portal
+    amalit-api:
+      rule: "Host(`amalit-api.baragaun.com`)"
+      entryPoints:
+        - websecure
+      tls: {}
+      service: hadron-server
+    amalit-portal:
+      rule: "Host(`amalit.baragaun.com`)"
+      entryPoints:
+        - websecure
+      tls: {}
+      service: hadron-portal
+    mrserver:
+      rule: "Host(`server.marketrailz.com`)"
+      entryPoints:
+        - websecure
+      tls: {}
+      service: mrserver
+    tapco:
+      rule: "Host(`tapco.marketrailz.com`)"
+      entryPoints:
+        - websecure
+      tls: {}
+      service: tapco
+    kcu:
+      rule: "Host(`kcu.marketrailz.com`)"
+      entryPoints:
+        - websecure
+      tls: {}
+      service: kcu
+    hadron-cms:
+      rule: "Host(`cms-admin.hadronmemory.com`)"
+      entryPoints:
+        - websecure
+      tls: {}
+      service: hadron-cms
+  services:
+    hadron-server:
+      loadBalancer:
+        servers:
+          - url: "http://hadron-server:10300"
+        healthCheck:
+          path: /health
+          interval: 3s
+          timeout: 2s
+    hadron-portal:
+      loadBalancer:
+        servers:
+          - url: "http://hadron-portal:10400"
+    mrserver:
+      loadBalancer:
+        servers:
+          - url: "http://mrserver:8090"
+    tapco:
+      loadBalancer:
+        servers:
+          - url: "http://tapco:3000"
+    kcu:
+      loadBalancer:
+        servers:
+          - url: "http://kcu:3080"
+    hadron-cms:
+      loadBalancer:
+        servers:
+          - url: "http://hadron-cms:3000"
+tls:
+  certificates:
+    - certFile: /certs/baragaun.com.pem
+      keyFile: /certs/baragaun.com-priv.pem
+    - certFile: /certs/hadronmem.com.pem
+      keyFile: /certs/hadronmem.com-priv.pem
+    - certFile: /certs/hadronmemory.com.pem
+      keyFile: /certs/hadronmemory.com-priv.pem
+    - certFile: /certs/marketrailz.com.pem
+      keyFile: /certs/marketrailz.com-priv.pem
+  stores:
+    default:
+      defaultCertificate:
+        certFile: /certs/baragaun.com.pem
+        keyFile: /certs/baragaun.com-priv.pem
