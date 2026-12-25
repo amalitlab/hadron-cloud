@@ -58,6 +58,12 @@ PROMOTE_TIMEOUT=${PG_BACKUP_PROMOTE_TIMEOUT:-3m}   # server-side copy of one run
 KILL_AFTER=${PG_BACKUP_KILL_AFTER:-30s}
 CATCHUP_MAX_AGE_S=172800   # 48 h, under hourly/'s 3 d lifecycle: never re-upload a file whose hourly copy expired
 RCLONE_BOUNDS=(--timeout 2m --contimeout 30s --retries 2 --low-level-retries 5)
+# Upload log (#30, evidence for #27): on the two upload copies only, a
+# transfer-rate line every minute and rclone's per-file, retry and timeout
+# messages, so the journal tells a slow upload from a stalled one. Not on the
+# listings or the promote (short, server-side). -v logs file names and
+# errors, never the remote's credentials.
+UPLOAD_LOG=(--stats 1m --stats-one-line -v)
 bounded() {
   local limit=$1; shift
   timeout --kill-after="$KILL_AFTER" "$limit" rclone "$@" "${RCLONE_BOUNDS[@]}"
@@ -214,7 +220,7 @@ staged_files=()
 # first, so the newest backup is offsite as soon as possible.
 bounded "$COPY_TIMEOUT" copy "$BACKUP_DIR" "$REMOTE/" \
   --include "*-${HOST}-*.dump" --include "globals-${HOST}-*.sql" \
-  --max-age "$(max_age 10800)" --transfers 4 --checkers 8
+  --max-age "$(max_age 10800)" --transfers 4 --checkers 8 "${UPLOAD_LOG[@]}"
 echo "uploaded: $REMOTE/ (this run: ${TS})"
 
 # --- Catch-up (#12) ------------------------------------------------------------
@@ -227,7 +233,7 @@ echo "uploaded: $REMOTE/ (this run: ${TS})"
 catchup_rc=0
 bounded "$CATCHUP_TIMEOUT" copy "$BACKUP_DIR" "$REMOTE/" \
   --include "*-${HOST}-*.dump" --include "globals-${HOST}-*.sql" \
-  --min-age 3h --max-age "$(max_age "$CATCHUP_MAX_AGE_S")" --transfers 1 --checkers 8 || catchup_rc=$?
+  --min-age 3h --max-age "$(max_age "$CATCHUP_MAX_AGE_S")" --transfers 1 --checkers 8 "${UPLOAD_LOG[@]}" || catchup_rc=$?
 if [ "$catchup_rc" = 0 ]; then
   echo "catch-up: done"
 else
