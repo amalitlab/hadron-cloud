@@ -1,23 +1,5 @@
 http:
   routers:
-    hc:
-      rule: "Host(`srv.hadronmemory.com`)"
-      entryPoints:
-        - websecure
-      tls: {}
-      service: hadron-server
-    hcmcp:
-      rule: "Host(`mcp.hadronmemory.com`)"
-      entryPoints:
-        - websecure
-      tls: {}
-      service: hadron-server
-    hadron-portal:
-      rule: "Host(`hadronmemory.com`)"
-      entryPoints:
-        - websecure
-      tls: {}
-      service: hadron-portal
     amalit-api:
       rule: "Host(`amalit-api.baragaun.com`)"
       entryPoints:
