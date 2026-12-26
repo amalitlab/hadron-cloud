@@ -52,7 +52,8 @@ DOW=$(date -u -d "@$NOW" +%u)
 # plus rclone's own limits on every call. The environment overrides exist for
 # test-pg-backup.sh; production uses the defaults.
 #
-# The main copy's limit is derived from this run's bytes (#34): at the rate
+# The main copy's limit is derived from the bytes it will send (#34): the
+# files in its window that hourly/ lacks (this run's, and a missed hour's), at the rate
 # floor, times 1.25, plus COPY_LEAD_S before the first byte moves (rclone
 # reads and hashes the big dump first: 2.5 min for 1.94 GiB on 2026-12-26),
 # never under 15 min. The floor is the rate #27 measured at rclone's default
@@ -273,18 +274,34 @@ if [ -n "$COPY_TIMEOUT" ]; then
   copy_limit=$COPY_TIMEOUT
   echo "copy-bound: $COPY_TIMEOUT (PG_BACKUP_COPY_TIMEOUT)"
 else
-  bytes=0
-  for f in "${final_files[@]}"; do bytes=$(( bytes + $(stat -c %s "$f") )); done
+  # The bytes the copy will send (#35 review): every local file it selects
+  # (the filters and its --max-age window, this run's and missed hours')
+  # that hourly/ does not hold at the same size. If the listing fails,
+  # every selected file counts, which errs long.
+  window_s=$(max_age 10800); window_s=${window_s%s}
+  declare -A owed_offsite=()
+  if listing=$(bounded "$LIST_TIMEOUT" lsf --files-only --format "sp" --separator ";" "$REMOTE/" \
+        --include "*-${HOST}-*.dump" --include "globals-${HOST}-*.sql" 2>/dev/null); then
+    while IFS= read -r line; do
+      [ -n "$line" ] && owed_offsite["${line#*;}"]=${line%%;*}
+    done <<< "$listing"
+  fi
+  bytes=0; pending=0
+  while IFS= read -r f; do
+    size=$(stat -c %s "$f")
+    [ "${owed_offsite[$(basename "$f")]:-x}" = "$size" ] && continue
+    bytes=$(( bytes + size )); pending=$(( pending + 1 ))
+  done < <(find "$BACKUP_DIR" -maxdepth 1 -type f "${FINAL_NAMES[@]}" -newermt "@$(( $(date -u +%s) - window_s ))")
   derived=$(( COPY_LEAD_S + (bytes * 5 + 4 * RATE_FLOOR_KIBPS * 1024 - 1) / (4 * RATE_FLOOR_KIBPS * 1024) ))
   (( derived < COPY_MIN_S )) && derived=$COPY_MIN_S
   cap=$(( $(budget_left) - reserve ))
   (( cap < 60 )) && cap=60
   if (( derived > cap )); then
     copy_limit=${cap}s
-    echo "copy-bound: ${cap}s (capped by the run budget; derived ${derived}s from ${bytes} bytes at ${RATE_FLOOR_KIBPS} KiB/s x1.25 + ${COPY_LEAD_S}s)"
+    echo "copy-bound: ${cap}s (capped by the run budget; derived ${derived}s from ${bytes} bytes in ${pending} files at ${RATE_FLOOR_KIBPS} KiB/s x1.25 + ${COPY_LEAD_S}s)"
   else
     copy_limit=${derived}s
-    echo "copy-bound: ${derived}s (${bytes} bytes at ${RATE_FLOOR_KIBPS} KiB/s x1.25 + ${COPY_LEAD_S}s, at least ${COPY_MIN_S}s)"
+    echo "copy-bound: ${derived}s (${bytes} bytes in ${pending} files at ${RATE_FLOOR_KIBPS} KiB/s x1.25 + ${COPY_LEAD_S}s, at least ${COPY_MIN_S}s)"
   fi
 fi
 bounded "$copy_limit" copy "$BACKUP_DIR" "$REMOTE/" \

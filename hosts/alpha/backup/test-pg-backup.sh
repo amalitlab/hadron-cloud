@@ -251,6 +251,7 @@ start=$SECONDS
 rc=0; COPY_T=2s RCLONE_STALL=main TEST_TS=2026-12-24-1215 run_backup || rc=$?
 [[ $rc == 124 ]] || fail "stalled copy exited $rc, expected 124"
 (( SECONDS - start < 20 )) || fail "stalled copy was not bounded"
+grep -qE '^--kill-after=1s 2s rclone copy ' "$case_dir/timeout-calls" || fail "pinned PG_BACKUP_COPY_TIMEOUT=2s did not reach the copy's timeout"
 [[ $(final_count) == "$n_files" ]] || fail "dumps not kept after the stall"
 [[ ! -d "$(hourly)" || -z $(ls -A "$(hourly)") ]] || fail "stalled copy uploaded something"
 TEST_TS=2026-12-24-1315 run_backup || fail "run after the stall failed"
@@ -371,15 +372,15 @@ grep -q '^RATE_FLOOR_KIBPS=${PG_BACKUP_RATE_FLOOR_KIBPS:-1331}' "$source_dir/pg-
   || fail "the default rate floor is not 1331 KiB/s (1.3 MiB/s, #27)"
 copy_bound() {   # the main copy's limit in seconds, from the timeout log
   local line
-  line=$(grep -E ' rclone copy [^ ]*/backup ' "$case_dir/timeout-calls" | grep -v -- '--min-age') || fail "no main copy bound recorded"
-  set -- $line; [[ $1 == --kill-after=* ]] || fail "unexpected timeout call: $line"; echo "${2%s}"
+  line=$(grep -E ' rclone copy [^ ]*/backup ' "$case_dir/timeout-calls" | grep -v -- '--min-age') || { echo none; return; }
+  set -- $line; [[ $1 == --kill-after=* ]] || { echo "bad:$line"; return; }; echo "${2%s}"
 }
-expected_bound() {   # expected_bound <rate KiB/s>: from the files this run published
-  local bytes=0 f
-  for f in "$case_dir"/backup/*-alpha-"$TEST_TS".dump "$case_dir"/backup/globals-alpha-"$TEST_TS".sql; do
+expected_bound() {   # expected_bound <rate KiB/s> [extra file...]: this run's files plus the extra ones
+  local rate=$1 bytes=0 f; shift
+  for f in "$case_dir"/backup/*-alpha-"$TEST_TS".dump "$case_dir"/backup/globals-alpha-"$TEST_TS".sql "$@"; do
     bytes=$(( bytes + $(stat -c %s "$f") ))
   done
-  local b=$(( 180 + (bytes * 5 + 4 * $1 * 1024 - 1) / (4 * $1 * 1024) ))
+  local b=$(( 180 + (bytes * 5 + 4 * rate * 1024 - 1) / (4 * rate * 1024) ))
   (( b < 900 )) && b=900
   echo "$b"
 }
@@ -402,6 +403,18 @@ got2=$(copy_bound); want2=$(expected_bound 2)
 prepare_case bound-floor
 TEST_TS=2026-12-24-1615 run_backup || fail "bound-floor run failed"
 [[ $(copy_bound) == 900 ]] || fail "small run's copy bound $(copy_bound) s, expected the 900 s floor"
+#     A missed hour's dump still in the 3 h window and not offsite counts too
+#     (#35 review); one already in hourly/ at the same size does not.
+prepare_case bound-pending
+touch -d '100 hours ago' "$case_dir/backup/.pg-backup-staged-since"
+missed="$case_dir/backup/hadron-alpha-2026-12-24-1515.dump"; head -c $((2048 * 1024)) /dev/zero > "$missed"; touch -d '1 hour ago' "$missed"
+sent="$case_dir/backup/hadron-alpha-2026-12-24-1415.dump"; head -c $((1024 * 1024)) /dev/zero > "$sent"; touch -d '2 hours ago' "$sent"
+mkdir -p "$(hourly)"; cp -p "$sent" "$(hourly)/"
+TEST_TS=2026-12-24-1615 DUMP_KIB=2048 PG_BACKUP_RATE_FLOOR_KIBPS=2 PG_BACKUP_RUN_BUDGET=2h run_env bash "$case_dir/pg-backup.sh" > "$case_dir/run.log" 2>&1 \
+  || fail "bound-pending run failed"
+want=$(expected_bound 2 "$missed"); got=$(copy_bound)
+[[ $got == "$want" ]] || fail "copy bound $got s with a missed hour pending, expected $want s (this run + the missed dump, not the one offsite)"
+grep -q "^copy-bound: ${want}s (.* in $((n_files + 1)) files " "$case_dir/run.log" || fail "copy-bound line does not count $((n_files + 1)) files"
 
 # 17. Run budget (#34): the copy bound is capped so the run, with the
 #     promotes it still owes, ends inside PG_BACKUP_RUN_BUDGET (default
