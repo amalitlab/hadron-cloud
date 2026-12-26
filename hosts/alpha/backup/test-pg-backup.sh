@@ -126,6 +126,9 @@ prepare_case() {
   sed 's|^TS=\$(date -u -d "@\$NOW" +%Y-%m-%d-%H%M)$|TS=${TEST_TS:-$(date -u -d "@$NOW" +%Y-%m-%d-%H%M)}|' \
     "$source_dir/pg-backup.sh" > "$case_dir/pg-backup.sh"
   grep -q '^TS=\${TEST_TS' "$case_dir/pg-backup.sh" || { echo "test hook for TS did not apply" >&2; exit 1; }
+  # And the weekday, so a case can be a Sunday (#35 review).
+  sed -i 's|^DOW=\$(date -u -d "@\$NOW" +%u)$|DOW=${TEST_DOW:-$(date -u -d "@$NOW" +%u)}|' "$case_dir/pg-backup.sh"
+  grep -q '^DOW=\${TEST_DOW' "$case_dir/pg-backup.sh" || { echo "test hook for DOW did not apply" >&2; exit 1; }
   : > "$case_dir/upload-manifest"; : > "$case_dir/catchup-manifest"; : > "$case_dir/rclone-calls"; : > "$case_dir/rclone-args"; : > "$case_dir/timeout-calls"
 }
 
@@ -415,10 +418,9 @@ today=$(date -u +%Y-%m-%d)
 #  17a. First run of the day: each owed promote reserves 2 listings, the
 #       copy and 3 kill-afters (2*60+180+3 = 303 s; daily, and weekly on a
 #       Sunday); the derived ~1.5 k s bound is cut to what is left.
-tiers=1; [ "$(date -u +%u)" = 7 ] && tiers=2
-owed=$(( 303 * tiers )); listed=$(( 61 * tiers ))
+owed=303; listed=61   # a weekday (TEST_DOW=3): daily/ only
 prepare_case budget
-TEST_TS=$today-1715 DUMP_KIB=2048 PG_BACKUP_RATE_FLOOR_KIBPS=2 PG_BACKUP_RUN_BUDGET=800s \
+TEST_DOW=3 TEST_TS=$today-1715 DUMP_KIB=2048 PG_BACKUP_RATE_FLOOR_KIBPS=2 PG_BACKUP_RUN_BUDGET=800s \
   run_env bash "$case_dir/pg-backup.sh" > "$case_dir/run.log" 2>&1 || fail "budget run failed"
 got=$(copy_bound)
 (( got <= 800 - owed && got >= 800 - owed - 10 )) || fail "capped copy bound $got s, expected about $((800 - owed)) s"
@@ -427,16 +429,30 @@ cb=$(catchup_bound); [[ $cb != none ]] || fail "catch-up did not run"
 (( cb <= 800 - owed )) || fail "catch-up bound $cb s exceeds what the budget leaves"
 grep -q '^promoted: daily/' "$case_dir/run.log" || fail "daily not promoted in the budget run"
 #  17b. Same day, the tiers already hold the day: no promote owed, only the
-#       tier listing (60 + 1 s each) is reserved.
+#       tier listing (60 + 1 s) is reserved.
 : > "$case_dir/timeout-calls"
-TEST_TS=$today-1815 DUMP_KIB=2048 PG_BACKUP_RATE_FLOOR_KIBPS=2 PG_BACKUP_RUN_BUDGET=800s \
+TEST_DOW=3 TEST_TS=$today-1815 DUMP_KIB=2048 PG_BACKUP_RATE_FLOOR_KIBPS=2 PG_BACKUP_RUN_BUDGET=800s \
   run_env bash "$case_dir/pg-backup.sh" > "$case_dir/run.log" 2>&1 || fail "second budget run failed"
 got=$(copy_bound)
 (( got <= 800 - listed && got >= 800 - listed - 10 )) || fail "copy bound $got s on a run that owes no promote, expected about $((800 - listed)) s"
+#  17d. First run on a Sunday: daily/ and weekly/ are both owed (2 x 303 s).
+prepare_case budget-sunday
+TEST_DOW=7 TEST_TS=$today-1715 DUMP_KIB=2048 PG_BACKUP_RATE_FLOOR_KIBPS=2 PG_BACKUP_RUN_BUDGET=800s \
+  run_env bash "$case_dir/pg-backup.sh" > "$case_dir/run.log" 2>&1 || fail "Sunday budget run failed"
+got=$(copy_bound)
+(( got <= 800 - 606 && got >= 800 - 606 - 10 )) || fail "Sunday copy bound $got s, expected about $((800 - 606)) s (two owed promotes)"
+grep -q '^promoted: weekly/' "$case_dir/run.log" || fail "weekly not promoted on the Sunday run"
+#  17e. Under 30 s left: the catch-up is skipped, not run with a few seconds.
+prepare_case budget-thin
+TEST_DOW=3 TEST_TS=$today-1715 PG_BACKUP_RUN_BUDGET=328s run_backup || fail "thin-budget run failed"
+[[ $(catchup_bound) == none ]] || fail "catch-up ran with under 30 s left (bound $(catchup_bound) s)"
+grep -qE '^catch-up: skipped \(the run budget leaves [0-9]+s\)' "$case_dir/run.log" || fail "no skip line with the seconds left"
+left=$(sed -nE 's/^catch-up: skipped \(the run budget leaves ([0-9]+)s\).*/\1/p' "$case_dir/run.log")
+(( left > 0 )) || fail "thin-budget case left $left s: it does not tell the 30 s threshold from 0"
 #  17c. Budget spent: the catch-up is skipped (logged), the copy keeps a
 #       60 s floor, and the run does not fail for it.
 prepare_case budget-spent
-rc=0; TEST_TS=2026-12-24-1915 PG_BACKUP_RUN_BUDGET=300s run_backup || rc=$?
+rc=0; TEST_DOW=3 TEST_TS=2026-12-24-1915 PG_BACKUP_RUN_BUDGET=300s run_backup || rc=$?
 [[ $rc == 0 ]] || fail "budget-spent run exited $rc"
 [[ $(copy_bound) == 60 ]] || fail "copy bound $(copy_bound) s with the budget spent, expected the 60 s floor"
 [[ $(catchup_bound) == none ]] || fail "catch-up ran with the budget spent"

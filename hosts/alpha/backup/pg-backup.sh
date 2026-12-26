@@ -84,7 +84,8 @@ UPLOAD_LOG=(--stats 1m --stats-one-line -v)
 # connection), so throughput follows the number of parts in flight. 16 parts
 # of 16 MiB for each file above rclone's 200 MiB multipart cutoff (only the
 # hadron dump): about 4x the default 4 parts, buffering 16 x 16 MiB = 256 MiB
-# of RAM per such file (two at most: this run's and a missed hour's). The
+# of RAM per such file (up to three in the main copy's 3 h window: this
+# run's and two missed hours'; 768 MiB). The
 # small dumps go in one PUT each and are not affected. Uploads only.
 UPLOAD_PARALLEL=(--s3-upload-concurrency 16 --s3-chunk-size 16M)
 secs() {   # secs <duration>: 90, 90s, 2m or 1h as seconds
