@@ -20,8 +20,10 @@
 #   (see below).
 # - Local retention: prune_local runs on EVERY exit (EXIT trap). An aged file
 #   is deleted only when hourly/ holds a file of the same name and size.
-# - Bounds (#19): every rclone call has a wall-clock limit and rclone's own
-#   I/O limits; the unit's TimeoutStartSec is the backstop. A run that hits a
+# - Bounds (#19, #34): every rclone call has a wall-clock limit and rclone's
+#   own I/O limits; the upload's limit follows this run's size, and every step
+#   after the dumps fits one run budget under the unit's TimeoutStartSec,
+#   which is the backstop. A run that hits a
 #   bound fails the unit and leaves its files local for the next run.
 # - Stale alert (#12): a final-named local file older than RETENTION_HOURS +
 #   STALE_MARGIN_HOURS has no verified offsite copy (otherwise the prune
@@ -45,14 +47,29 @@ TS=$(date -u -d "@$NOW" +%Y-%m-%d-%H%M)
 DAY=$(date -u -d "@$NOW" +%Y-%m-%d)
 DOW=$(date -u -d "@$NOW" +%u)
 
-# --- Bounds (#19) -------------------------------------------------------------
+# --- Bounds (#19, sized in #34) ---------------------------------------------
 # Wall-clock limit per rclone step (`timeout`, then SIGKILL KILL_AFTER later)
-# plus rclone's own limits on every call. The worst case of all bounded steps
-# on a Sunday (two promotes) is about 39 min plus about 2 min of dumps, under
-# the unit's TimeoutStartSec=45min. The environment overrides exist for
+# plus rclone's own limits on every call. The environment overrides exist for
 # test-pg-backup.sh; production uses the defaults.
-COPY_TIMEOUT=${PG_BACKUP_COPY_TIMEOUT:-15m}        # this run's upload (normal: 6-9 min at ~1.4 MB/s)
-CATCHUP_TIMEOUT=${PG_BACKUP_CATCHUP_TIMEOUT:-12m}  # room for one ~550 MB dump at ~1.4 MB/s
+#
+# The main copy's limit is derived from the bytes it will send (#34): the
+# files in its window that hourly/ lacks (this run's, and a missed hour's), at the rate
+# floor, times 1.25, plus COPY_LEAD_S before the first byte moves (rclone
+# reads and hashes the big dump first: 2.5 min for 1.94 GiB on 2026-12-26),
+# never under 15 min. The floor is the rate #27 measured at rclone's default
+# multipart concurrency (latency-bound path, rtt 176 ms): 1.94 GiB is then
+# about 25.5 min, so a healthy slow upload is not killed. UPLOAD_PARALLEL
+# should make it faster; the bound does not count on that.
+# Every step after the dumps shares RUN_BUDGET, counted from the start of the
+# run and 3 min under the unit's TimeoutStartSec=45min (the EXIT trap's prune
+# needs at most about 90 s): the copy's limit is cut so the promotes this run
+# still owes fit, and the catch-up gets what is left, or is skipped.
+COPY_TIMEOUT=${PG_BACKUP_COPY_TIMEOUT:-}           # set: a fixed limit (tests); empty: derived
+RATE_FLOOR_KIBPS=${PG_BACKUP_RATE_FLOOR_KIBPS:-1331}   # 1.3 MiB/s, #27 (2026-12-26)
+COPY_LEAD_S=180
+COPY_MIN_S=900
+RUN_BUDGET=${PG_BACKUP_RUN_BUDGET:-42m}
+CATCHUP_TIMEOUT=${PG_BACKUP_CATCHUP_TIMEOUT:-12m}  # at most; less when the budget is short
 LIST_TIMEOUT=${PG_BACKUP_LIST_TIMEOUT:-1m}         # one tier listing; under systemd's 90 s stop timeout
 PROMOTE_TIMEOUT=${PG_BACKUP_PROMOTE_TIMEOUT:-3m}   # server-side copy of one run's files
 KILL_AFTER=${PG_BACKUP_KILL_AFTER:-30s}
@@ -64,6 +81,25 @@ RCLONE_BOUNDS=(--timeout 2m --contimeout 30s --retries 2 --low-level-retries 5)
 # listings or the promote (short, server-side). -v logs file names and
 # errors, never the remote's credentials.
 UPLOAD_LOG=(--stats 1m --stats-one-line -v)
+# Upload throughput (#34): the path is latency-bound (about 0.45 MB/s per
+# connection), so throughput follows the number of parts in flight. 16 parts
+# of 16 MiB for each file above rclone's 200 MiB multipart cutoff (only the
+# hadron dump): about 4x the default 4 parts, buffering 16 x 16 MiB = 256 MiB
+# of RAM per such file (up to three in the main copy's 3 h window: this
+# run's and two missed hours'; 768 MiB). The
+# small dumps go in one PUT each and are not affected. Uploads only.
+UPLOAD_PARALLEL=(--s3-upload-concurrency 16 --s3-chunk-size 16M)
+secs() {   # secs <duration>: 90, 90s, 2m or 1h as seconds
+  case $1 in
+    *h) echo $(( ${1%h} * 3600 )) ;;
+    *m) echo $(( ${1%m} * 60 )) ;;
+    *s) echo $(( ${1%s} )) ;;
+    *) echo $(( $1 )) ;;
+  esac
+}
+budget_left() {   # seconds of RUN_BUDGET left now
+  echo $(( $(secs "$RUN_BUDGET") - ($(date -u +%s) - NOW) ))
+}
 bounded() {
   local limit=$1; shift
   timeout --kill-after="$KILL_AFTER" "$limit" rclone "$@" "${RCLONE_BOUNDS[@]}"
@@ -214,13 +250,63 @@ for ((i=${#staged_files[@]}-1; i>=0; i--)); do
 done
 staged_files=()
 
+# --- What the promotes still owe (#34) -------------------------------------
+# Listed before the upload, so the budget reserves time only for a promote
+# this run will make: an owed tier needs its listing, the copy and the check
+# listing; a tier that already holds the day needs its one listing. A failed
+# listing counts as owed. promote() lists again and decides by itself.
+TIERS=(daily); [ "$DOW" = 7 ] && TIERS+=(weekly)
+reserve=0
+for tier in "${TIERS[@]}"; do
+  if listing=$(bounded "$LIST_TIMEOUT" lsf "${BUCKET}/${tier}/" --files-only --include "*-${HOST}-${DAY}-*" 2>/dev/null) \
+      && [ -n "$listing" ]; then
+    reserve=$(( reserve + $(secs "$LIST_TIMEOUT") + $(secs "$KILL_AFTER") ))
+  else
+    reserve=$(( reserve + 2 * $(secs "$LIST_TIMEOUT") + $(secs "$PROMOTE_TIMEOUT") + 3 * $(secs "$KILL_AFTER") ))
+  fi
+done
+
 # --- Offsite upload to Hetzner Object Storage ------------------------------
 # Copy (not sync): never deletes remote objects. rclone skips already-uploaded
 # files by size. --max-age 3h: this run's files and a missed hour or two
 # first, so the newest backup is offsite as soon as possible.
-bounded "$COPY_TIMEOUT" copy "$BACKUP_DIR" "$REMOTE/" \
+if [ -n "$COPY_TIMEOUT" ]; then
+  copy_limit=$COPY_TIMEOUT
+  echo "copy-bound: $COPY_TIMEOUT (PG_BACKUP_COPY_TIMEOUT)"
+else
+  # The bytes the copy will send (#35 review): every local file it selects
+  # (the filters and its --max-age window, this run's and missed hours')
+  # that hourly/ does not hold at the same size. If the listing fails,
+  # every selected file counts, which errs long.
+  window_s=$(max_age 10800); window_s=${window_s%s}
+  declare -A owed_offsite=()
+  if listing=$(bounded "$LIST_TIMEOUT" lsf --files-only --format "sp" --separator ";" "$REMOTE/" \
+        --include "*-${HOST}-*.dump" --include "globals-${HOST}-*.sql" 2>/dev/null); then
+    while IFS= read -r line; do
+      [ -n "$line" ] && owed_offsite["${line#*;}"]=${line%%;*}
+    done <<< "$listing"
+  fi
+  bytes=0; pending=0
+  while IFS= read -r f; do
+    size=$(stat -c %s "$f")
+    [ "${owed_offsite[$(basename "$f")]:-x}" = "$size" ] && continue
+    bytes=$(( bytes + size )); pending=$(( pending + 1 ))
+  done < <(find "$BACKUP_DIR" -maxdepth 1 -type f "${FINAL_NAMES[@]}" -newermt "@$(( $(date -u +%s) - window_s ))")
+  derived=$(( COPY_LEAD_S + (bytes * 5 + 4 * RATE_FLOOR_KIBPS * 1024 - 1) / (4 * RATE_FLOOR_KIBPS * 1024) ))
+  (( derived < COPY_MIN_S )) && derived=$COPY_MIN_S
+  cap=$(( $(budget_left) - reserve ))
+  (( cap < 60 )) && cap=60
+  if (( derived > cap )); then
+    copy_limit=${cap}s
+    echo "copy-bound: ${cap}s (capped by the run budget; derived ${derived}s from ${bytes} bytes in ${pending} files at ${RATE_FLOOR_KIBPS} KiB/s x1.25 + ${COPY_LEAD_S}s)"
+  else
+    copy_limit=${derived}s
+    echo "copy-bound: ${derived}s (${bytes} bytes in ${pending} files at ${RATE_FLOOR_KIBPS} KiB/s x1.25 + ${COPY_LEAD_S}s, at least ${COPY_MIN_S}s)"
+  fi
+fi
+bounded "$copy_limit" copy "$BACKUP_DIR" "$REMOTE/" \
   --include "*-${HOST}-*.dump" --include "globals-${HOST}-*.sql" \
-  --max-age "$(max_age 10800)" --transfers 4 --checkers 8 "${UPLOAD_LOG[@]}"
+  --max-age "$(max_age 10800)" --transfers 4 --checkers 8 "${UPLOAD_PARALLEL[@]}" "${UPLOAD_LOG[@]}"
 echo "uploaded: $REMOTE/ (this run: ${TS})"
 
 # --- Catch-up (#12) ------------------------------------------------------------
@@ -229,15 +315,25 @@ echo "uploaded: $REMOTE/ (this run: ${TS})"
 # instead of holding the unit for hours (2026-10-28). Never older than 48 h:
 # a local file whose hourly/ copy expired (3 d) must not be re-uploaded.
 # Never older than the install marker.
-# A failed or cut-short catch-up fails the run after the promote.
+# A failed or cut-short catch-up fails the run after the promote. One the
+# run budget leaves under 30 s for is skipped without failing the
+# run: the next run tries again, and a file that never gets offsite raises
+# the stale alert.
 catchup_rc=0
-bounded "$CATCHUP_TIMEOUT" copy "$BACKUP_DIR" "$REMOTE/" \
-  --include "*-${HOST}-*.dump" --include "globals-${HOST}-*.sql" \
-  --min-age 3h --max-age "$(max_age "$CATCHUP_MAX_AGE_S")" --transfers 1 --checkers 8 "${UPLOAD_LOG[@]}" || catchup_rc=$?
-if [ "$catchup_rc" = 0 ]; then
-  echo "catch-up: done"
+catchup_left=$(( $(budget_left) - reserve ))
+catchup_limit=$(secs "$CATCHUP_TIMEOUT")
+(( catchup_limit > catchup_left )) && catchup_limit=$catchup_left
+if (( catchup_left < 30 )); then
+  echo "catch-up: skipped (the run budget leaves ${catchup_left}s); the next run continues"
 else
-  echo "catch-up: incomplete (exit $catchup_rc); the next run continues" >&2
+  bounded "${catchup_limit}s" copy "$BACKUP_DIR" "$REMOTE/" \
+    --include "*-${HOST}-*.dump" --include "globals-${HOST}-*.sql" \
+    --min-age 3h --max-age "$(max_age "$CATCHUP_MAX_AGE_S")" --transfers 1 --checkers 8 "${UPLOAD_PARALLEL[@]}" "${UPLOAD_LOG[@]}" || catchup_rc=$?
+  if [ "$catchup_rc" = 0 ]; then
+    echo "catch-up: done"
+  else
+    echo "catch-up: incomplete (exit $catchup_rc); the next run continues" >&2
+  fi
 fi
 
 # --- Daily / weekly tiers (server-side copies; lifecycle rules expire them) --
