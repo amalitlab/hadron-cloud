@@ -46,7 +46,8 @@ cat > "$work/bin/rclone" <<'EOF'
 # Fake rclone: "hetzner:<path>" is "$FAKE_BUCKET/<path>". Supports the calls
 # pg-backup.sh makes: copy (local or remote source, --include, --min-age,
 # --max-age) and lsf (--include, --format sp). RCLONE_STALL names one kind of
-# call (main, catchup, promote, lsf-hourly, lsf-tier) that sleeps instead.
+# call (main, catchup, promote, lsf-hourly, lsf-tier) that sleeps instead;
+# RCLONE_FAIL names one that exits 1 at once.
 # RCLONE_ARGS gets one line per call: the kind, then every argument.
 set -euo pipefail
 cmd=$1; shift
@@ -83,6 +84,7 @@ if [ -n "$min_age" ] && [ -n "$max_age" ] && (( $(seconds "$min_age") > $(second
   echo "filter: --min-age can't be larger than --max-age" >&2; exit 1
 fi
 if [ "${RCLONE_STALL:-}" = "$kind" ]; then echo $$ > "$STALL_PIDFILE"; exec sleep 30; fi
+if [ "${RCLONE_FAIL:-}" = "$kind" ]; then echo "rclone stub: $kind failed" >&2; exit 1; fi
 src=$(path "${pos[0]}")
 case $cmd in
   copy)
@@ -141,12 +143,15 @@ prepare_case() {
   : > "$case_dir/upload-manifest"; : > "$case_dir/catchup-manifest"; : > "$case_dir/rclone-calls"; : > "$case_dir/rclone-args"; : > "$case_dir/timeout-calls"
 }
 
+# Every case runs as a Wednesday unless it sets TEST_DOW, so the suite does the
+# same thing on a Sunday, when weekly/ is owed too (#36).
 env_args() {   # sets ENV_ARGS for one run
   ENV_ARGS=(PATH="$work/bin:$PATH" PG_BACKUP_DIR="$case_dir/backup" FAKE_BUCKET="$case_dir/bucket"
     UPLOAD_MANIFEST="$case_dir/upload-manifest" CATCHUP_MANIFEST="$case_dir/catchup-manifest"
     RCLONE_CALLS="$case_dir/rclone-calls" RCLONE_ARGS="$case_dir/rclone-args" STALL_PIDFILE="$case_dir/stall.pid" LN_LOG="$case_dir/ln-calls"
     TIMEOUT_LOG="$case_dir/timeout-calls" PG_BACKUP_CATCHUP_TIMEOUT="${CATCHUP_T:-12m}"
-    PG_BACKUP_LIST_TIMEOUT="${LIST_T:-1m}" PG_BACKUP_PROMOTE_TIMEOUT="${PROMOTE_T:-3m}" PG_BACKUP_KILL_AFTER=1s)
+    PG_BACKUP_LIST_TIMEOUT="${LIST_T:-1m}" PG_BACKUP_PROMOTE_TIMEOUT="${PROMOTE_T:-3m}" PG_BACKUP_KILL_AFTER=1s
+    TEST_DOW="${TEST_DOW:-3}")
   # The copy bound is derived from the run's size (#34) unless a case pins it.
   if [ -n "${COPY_T:-}" ]; then ENV_ARGS+=(PG_BACKUP_COPY_TIMEOUT="$COPY_T"); fi
 }
@@ -385,6 +390,19 @@ copy_bound() {   # the main copy's limit in seconds, from the timeout log
   line=$(grep -E ' rclone copy [^ ]*/backup ' "$case_dir/timeout-calls" | grep -v -- '--min-age') || { echo none; return; }
   set -- $line; [[ $1 == --kill-after=* ]] || { echo "bad:$line"; return; }; echo "${2%s}"
 }
+# copy_bound and catchup_bound can answer `none` or `bad:...`, which shell
+# arithmetic would read as 0 or trip over: check a value here before any (( )).
+need_seconds() {   # need_seconds <what> <value>
+  [[ $2 =~ ^[0-9]+$ ]] || fail "$1 is not a number of seconds: '$2'"
+}
+prepare_case bound-guard
+[[ $(copy_bound) == none ]] || fail "copy_bound without a call is $(copy_bound), expected none"
+printf 'unexpected rclone copy %s/backup x\n' "$case_dir" > "$case_dir/timeout-calls"
+[[ $(copy_bound) == bad:* ]] || fail "copy_bound on a malformed call is $(copy_bound), expected bad:..."
+for value in none "$(copy_bound)" ''; do
+  if (need_seconds guard "$value") 2>/dev/null; then fail "need_seconds accepted '$value'"; fi
+done
+(need_seconds guard 900) || fail "need_seconds refused 900"
 expected_bound() {   # expected_bound <rate KiB/s> [extra file...]: this run's files plus the extra ones
   local rate=$1 bytes=0 f; shift
   for f in "$case_dir"/backup/*-alpha-"$TEST_TS".dump "$case_dir"/backup/globals-alpha-"$TEST_TS".sql "$@"; do
@@ -398,7 +416,7 @@ prepare_case bound-derived
 TEST_TS=2026-12-24-1615 DUMP_KIB=2048 PG_BACKUP_RATE_FLOOR_KIBPS=2 PG_BACKUP_RUN_BUDGET=2h run_env bash "$case_dir/pg-backup.sh" > "$case_dir/run.log" 2>&1 \
   || fail "bound-derived run failed"
 TEST_TS=2026-12-24-1615
-want=$(expected_bound 2); got=$(copy_bound)
+want=$(expected_bound 2); got=$(copy_bound); need_seconds "copy bound" "$got"
 (( want > 900 )) || fail "case too small to tell a derived bound from 15 min ($want s)"
 [[ $got == "$want" ]] || fail "copy bound $got s, expected $want s (bytes at 2 KiB/s x1.25 + 180 s)"
 grep -q "^copy-bound: ${want}s " "$case_dir/run.log" || fail "no copy-bound line for ${want}s"
@@ -406,7 +424,7 @@ grep -q "^copy-bound: ${want}s " "$case_dir/run.log" || fail "no copy-bound line
 prepare_case bound-double
 TEST_TS=2026-12-24-1615 DUMP_KIB=4096 PG_BACKUP_RATE_FLOOR_KIBPS=2 PG_BACKUP_RUN_BUDGET=2h run_env bash "$case_dir/pg-backup.sh" > "$case_dir/run.log" 2>&1 \
   || fail "bound-double run failed"
-got2=$(copy_bound); want2=$(expected_bound 2)
+got2=$(copy_bound); want2=$(expected_bound 2); need_seconds "copy bound" "$got2"
 [[ $got2 == "$want2" ]] || fail "copy bound $got2 s, expected $want2 s"
 (( got2 - 180 > 2 * (got - 180) - 10 )) || fail "bound did not grow with the dump: $got s -> $got2 s"
 #     A small run keeps the 15 min floor.
@@ -425,6 +443,32 @@ TEST_TS=2026-12-24-1615 DUMP_KIB=2048 PG_BACKUP_RATE_FLOOR_KIBPS=2 PG_BACKUP_RUN
 want=$(expected_bound 2 "$missed"); got=$(copy_bound)
 [[ $got == "$want" ]] || fail "copy bound $got s with a missed hour pending, expected $want s (this run + the missed dump, not the one offsite)"
 grep -q "^copy-bound: ${want}s (.* in $((n_files + 1)) files " "$case_dir/run.log" || fail "copy-bound line does not count $((n_files + 1)) files"
+#     The hourly/ listing fails (#36): every file in the window counts, the
+#     missed dump and the one already offsite, so the bound errs long.
+prepare_case bound-listing-fails
+touch -d '100 hours ago' "$case_dir/backup/.pg-backup-staged-since"
+missed="$case_dir/backup/hadron-alpha-2026-12-24-1515.dump"; head -c $((2048 * 1024)) /dev/zero > "$missed"; touch -d '1 hour ago' "$missed"
+sent="$case_dir/backup/hadron-alpha-2026-12-24-1415.dump"; head -c $((1024 * 1024)) /dev/zero > "$sent"; touch -d '2 hours ago' "$sent"
+mkdir -p "$(hourly)"; cp -p "$sent" "$(hourly)/"
+TEST_TS=2026-12-24-1615 DUMP_KIB=2048 PG_BACKUP_RATE_FLOOR_KIBPS=2 PG_BACKUP_RUN_BUDGET=2h RCLONE_FAIL=lsf-hourly \
+  run_env bash "$case_dir/pg-backup.sh" > "$case_dir/run.log" 2>&1 || fail "bound-listing-fails run failed"
+want=$(expected_bound 2 "$missed" "$sent"); got=$(copy_bound)
+[[ $got == "$want" ]] || fail "copy bound $got s with the hourly/ listing failing, expected $want s (every file in the window)"
+grep -q "^copy-bound: ${want}s (.* in $((n_files + 2)) files " "$case_dir/run.log" || fail "copy-bound line does not count $((n_files + 2)) files"
+#     Two edges of the sizing (#36): a file hourly/ holds under the same name
+#     at another size is still owed; a local file past the 3 h window is not
+#     the main copy's, so it does not count (the catch-up takes it).
+prepare_case bound-edges
+touch -d '100 hours ago' "$case_dir/backup/.pg-backup-staged-since"
+resized="$case_dir/backup/hadron-alpha-2026-12-24-1515.dump"; head -c $((2048 * 1024)) /dev/zero > "$resized"; touch -d '1 hour ago' "$resized"
+mkdir -p "$(hourly)"; printf 'cut short\n' > "$(hourly)/$(basename "$resized")"
+aged="$case_dir/backup/hadron-alpha-2026-12-24-1255.dump"; head -c $((1024 * 1024)) /dev/zero > "$aged"; touch -d '200 minutes ago' "$aged"
+TEST_TS=2026-12-24-1615 DUMP_KIB=2048 PG_BACKUP_RATE_FLOOR_KIBPS=2 PG_BACKUP_RUN_BUDGET=2h run_env bash "$case_dir/pg-backup.sh" > "$case_dir/run.log" 2>&1 \
+  || fail "bound-edges run failed"
+want=$(expected_bound 2 "$resized"); got=$(copy_bound)
+[[ $got == "$want" ]] || fail "copy bound $got s, expected $want s (this run + the dump offsite at another size, not the one past the 3 h window)"
+grep -q "^copy-bound: ${want}s (.* in $((n_files + 1)) files " "$case_dir/run.log" || fail "copy-bound line does not count $((n_files + 1)) files"
+grep -qx "$(basename "$aged")" "$case_dir/catchup-manifest" || fail "the dump past the 3 h window was not left to the catch-up"
 
 # 17. Run budget (#34): the copy bound is capped so the run, with the
 #     promotes it still owes, ends inside PG_BACKUP_RUN_BUDGET (default
@@ -446,10 +490,10 @@ prepare_case budget
 touch -d '100 hours ago' "$case_dir/backup/.pg-backup-staged-since"   # so the catch-up runs (#39)
 TEST_DOW=3 TEST_TS=$today-1715 DUMP_KIB=2048 PG_BACKUP_RATE_FLOOR_KIBPS=2 PG_BACKUP_RUN_BUDGET=800s \
   run_env bash "$case_dir/pg-backup.sh" > "$case_dir/run.log" 2>&1 || fail "budget run failed"
-got=$(copy_bound)
+got=$(copy_bound); need_seconds "capped copy bound" "$got"
 (( got <= 800 - owed && got >= 800 - owed - 10 )) || fail "capped copy bound $got s, expected about $((800 - owed)) s"
 grep -q '^copy-bound: .*capped' "$case_dir/run.log" || fail "no capped copy-bound line"
-cb=$(catchup_bound); [[ $cb != none ]] || fail "catch-up did not run"
+cb=$(catchup_bound); need_seconds "catch-up bound" "$cb"
 (( cb <= 800 - owed )) || fail "catch-up bound $cb s exceeds what the budget leaves"
 grep -q '^promoted: daily/' "$case_dir/run.log" || fail "daily not promoted in the budget run"
 #  17b. Same day, the tiers already hold the day: no promote owed, only the
@@ -457,22 +501,27 @@ grep -q '^promoted: daily/' "$case_dir/run.log" || fail "daily not promoted in t
 : > "$case_dir/timeout-calls"
 TEST_DOW=3 TEST_TS=$today-1815 DUMP_KIB=2048 PG_BACKUP_RATE_FLOOR_KIBPS=2 PG_BACKUP_RUN_BUDGET=800s \
   run_env bash "$case_dir/pg-backup.sh" > "$case_dir/run.log" 2>&1 || fail "second budget run failed"
-got=$(copy_bound)
+got=$(copy_bound); need_seconds "copy bound" "$got"
 (( got <= 800 - listed && got >= 800 - listed - 10 )) || fail "copy bound $got s on a run that owes no promote, expected about $((800 - listed)) s"
 #  17d. First run on a Sunday: daily/ and weekly/ are both owed (2 x 303 s).
 prepare_case budget-sunday
 TEST_DOW=7 TEST_TS=$today-1715 DUMP_KIB=2048 PG_BACKUP_RATE_FLOOR_KIBPS=2 PG_BACKUP_RUN_BUDGET=800s \
   run_env bash "$case_dir/pg-backup.sh" > "$case_dir/run.log" 2>&1 || fail "Sunday budget run failed"
-got=$(copy_bound)
+got=$(copy_bound); need_seconds "Sunday copy bound" "$got"
 (( got <= 800 - 606 && got >= 800 - 606 - 10 )) || fail "Sunday copy bound $got s, expected about $((800 - 606)) s (two owed promotes)"
 grep -q '^promoted: weekly/' "$case_dir/run.log" || fail "weekly not promoted on the Sunday run"
 #  17e. Under 30 s left: the catch-up is skipped, not run with a few seconds.
+#       The clock is frozen (#36), so exactly 328 - 303 = 25 s are left however
+#       long the run takes. The marker is old, so the frozen clock does not
+#       shorten the uploads' windows.
 prepare_case budget-thin
-TEST_DOW=3 TEST_TS=$today-1715 PG_BACKUP_RUN_BUDGET=328s run_backup || fail "thin-budget run failed"
+touch -d '100 hours ago' "$case_dir/backup/.pg-backup-staged-since"
+FROZEN_NOW=$(date -u +%s) TEST_DOW=3 TEST_TS=$today-1715 PG_BACKUP_RUN_BUDGET=328s run_env bash "$case_dir/pg-backup.sh" > "$case_dir/run.log" 2>&1 \
+  || fail "thin-budget run failed"
 [[ $(catchup_bound) == none ]] || fail "catch-up ran with under 30 s left (bound $(catchup_bound) s)"
 grep -qE '^catch-up: skipped \(the run budget leaves [0-9]+s\)' "$case_dir/run.log" || fail "no skip line with the seconds left"
 left=$(sed -nE 's/^catch-up: skipped \(the run budget leaves ([0-9]+)s\).*/\1/p' "$case_dir/run.log")
-(( left > 0 )) || fail "thin-budget case left $left s: it does not tell the 30 s threshold from 0"
+[[ $left == 25 ]] || fail "thin-budget case left $left s, expected 25 (between 0 and the 30 s threshold)"
 #  17c. Budget spent: the catch-up is skipped (logged), the copy keeps a
 #       60 s floor, and the run does not fail for it.
 prepare_case budget-spent
