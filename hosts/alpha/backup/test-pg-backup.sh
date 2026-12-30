@@ -123,9 +123,20 @@ printf '#!/usr/bin/env bash\n[ -n "${LN_LOG:-}" ] && echo "$*" >> "$LN_LOG"\nexe
 real_timeout=$(command -v timeout)
 printf '#!/usr/bin/env bash\n[ -n "${TIMEOUT_LOG:-}" ] && echo "$*" >> "$TIMEOUT_LOG"\nexec %s "$@"\n' "$real_timeout" > "$work/bin/timeout"
 # date wrapper: FROZEN_NOW stops the script's clock (`date -u +%s`), so a case
-# about the seconds left does not depend on how fast the host is (#36).
+# about the seconds left does not depend on how fast the host is (#36). With
+# CLOCK_STEP too, the first reading (the run's start) is FROZEN_NOW and every
+# later one is CLOCK_STEP seconds on (#38); CLOCK_STARTED is the marker file.
 real_date=$(command -v date)
-printf '#!/usr/bin/env bash\n[ -n "${FROZEN_NOW:-}" ] && [ "$*" = "-u +%%s" ] && { echo "$FROZEN_NOW"; exit 0; }\nexec %s "$@"\n' "$real_date" > "$work/bin/date"
+cat > "$work/bin/date" <<EOF
+#!/usr/bin/env bash
+if [ -n "\${FROZEN_NOW:-}" ] && [ "\$*" = "-u +%s" ]; then
+  if [ -z "\${CLOCK_STEP:-}" ]; then echo "\$FROZEN_NOW"
+  elif [ -e "\$CLOCK_STARTED" ]; then echo \$(( FROZEN_NOW + CLOCK_STEP ))
+  else : > "\$CLOCK_STARTED"; echo "\$FROZEN_NOW"; fi
+  exit 0
+fi
+exec $real_date "\$@"
+EOF
 chmod +x "$work/bin/"*
 
 n_files=$(( $(bash -c "$(grep '^DATABASES=' "$source_dir/pg-backup.sh"); echo \${#DATABASES[@]}") + 1 ))
@@ -522,6 +533,19 @@ FROZEN_NOW=$(date -u +%s) TEST_DOW=3 TEST_TS=$today-1715 PG_BACKUP_RUN_BUDGET=32
 grep -qE '^catch-up: skipped \(the run budget leaves [0-9]+s\)' "$case_dir/run.log" || fail "no skip line with the seconds left"
 left=$(sed -nE 's/^catch-up: skipped \(the run budget leaves ([0-9]+)s\).*/\1/p' "$case_dir/run.log")
 [[ $left == 25 ]] || fail "thin-budget case left $left s, expected 25 (between 0 and the 30 s threshold)"
+#  17f. The time already spent comes off the budget (#38): the clock moves a
+#       known step between the run's start and the upload, and both limits are
+#       exactly that much shorter (800 - 303 - step). The other cases allow
+#       10 s or stop the clock, so they pass if the elapsed time is ignored.
+for step in 0 120; do
+  prepare_case "budget-elapsed-$step"
+  touch -d '100 hours ago' "$case_dir/backup/.pg-backup-staged-since"
+  FROZEN_NOW=$(date -u +%s) CLOCK_STEP=$step CLOCK_STARTED="$case_dir/clock-started" TEST_DOW=3 TEST_TS=$today-1715 \
+    DUMP_KIB=2048 PG_BACKUP_RATE_FLOOR_KIBPS=2 PG_BACKUP_RUN_BUDGET=800s \
+    run_env bash "$case_dir/pg-backup.sh" > "$case_dir/run.log" 2>&1 || fail "elapsed-time run (step $step s) failed"
+  [[ $(copy_bound) == $((800 - owed - step)) ]] || fail "copy bound $(copy_bound) s after $step s, expected $((800 - owed - step)) s"
+  [[ $(catchup_bound) == $((800 - owed - step)) ]] || fail "catch-up bound $(catchup_bound) s after $step s, expected $((800 - owed - step)) s"
+done
 #  17c. Budget spent: the catch-up is skipped (logged), the copy keeps a
 #       60 s floor, and the run does not fail for it.
 prepare_case budget-spent
