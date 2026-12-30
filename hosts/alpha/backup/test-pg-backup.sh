@@ -69,6 +69,7 @@ done
 path() { if [[ $1 == hetzner:* ]]; then local p=${1#hetzner:}; echo "$FAKE_BUCKET/${p%/}"; else echo "${1%/}"; fi; }
 matches() { local g; [ ${#inc[@]} = 0 ] && return 0; for g in "${inc[@]}"; do [[ $1 == $g ]] && return 0; done; return 1; }
 minutes() { case $1 in *h) echo $(( ${1%h} * 60 )) ;; *s) echo $(( ${1%s} / 60 )) ;; *) echo "rclone stub: bad age $1" >&2; exit 2 ;; esac; }
+seconds() { case $1 in *h) echo $(( ${1%h} * 3600 )) ;; *s) echo "${1%s}" ;; *) echo "rclone stub: bad age $1" >&2; exit 2 ;; esac; }
 kind=$cmd
 if [ "$cmd" = copy ]; then
   if [[ ${pos[0]} == hetzner:* ]]; then kind=promote; elif [ -n "$min_age" ]; then kind=catchup; else kind=main; fi
@@ -77,6 +78,10 @@ else
 fi
 echo "$kind" >> "$RCLONE_CALLS"
 echo "$kind ${args[*]}" >> "$RCLONE_ARGS"
+# Real rclone refuses this pair before it does anything (#39).
+if [ -n "$min_age" ] && [ -n "$max_age" ] && (( $(seconds "$min_age") > $(seconds "$max_age") )); then
+  echo "filter: --min-age can't be larger than --max-age" >&2; exit 1
+fi
 if [ "${RCLONE_STALL:-}" = "$kind" ]; then echo $$ > "$STALL_PIDFILE"; exec sleep 30; fi
 src=$(path "${pos[0]}")
 case $cmd in
