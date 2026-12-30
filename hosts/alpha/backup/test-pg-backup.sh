@@ -70,6 +70,7 @@ done
 path() { if [[ $1 == hetzner:* ]]; then local p=${1#hetzner:}; echo "$FAKE_BUCKET/${p%/}"; else echo "${1%/}"; fi; }
 matches() { local g; [ ${#inc[@]} = 0 ] && return 0; for g in "${inc[@]}"; do [[ $1 == $g ]] && return 0; done; return 1; }
 minutes() { case $1 in *h) echo $(( ${1%h} * 60 )) ;; *s) echo $(( ${1%s} / 60 )) ;; *) echo "rclone stub: bad age $1" >&2; exit 2 ;; esac; }
+seconds() { case $1 in *h) echo $(( ${1%h} * 3600 )) ;; *s) echo "${1%s}" ;; *) echo "rclone stub: bad age $1" >&2; exit 2 ;; esac; }
 kind=$cmd
 if [ "$cmd" = copy ]; then
   if [[ ${pos[0]} == hetzner:* ]]; then kind=promote; elif [ -n "$min_age" ]; then kind=catchup; else kind=main; fi
@@ -78,6 +79,10 @@ else
 fi
 echo "$kind" >> "$RCLONE_CALLS"
 echo "$kind ${args[*]}" >> "$RCLONE_ARGS"
+# Real rclone refuses this pair before it does anything (#39).
+if [ -n "$min_age" ] && [ -n "$max_age" ] && (( $(seconds "$min_age") > $(seconds "$max_age") )); then
+  echo "filter: --min-age can't be larger than --max-age" >&2; exit 1
+fi
 if [ "${RCLONE_STALL:-}" = "$kind" ]; then echo $$ > "$STALL_PIDFILE"; exec sleep 30; fi
 if [ "${RCLONE_FAIL:-}" = "$kind" ]; then echo "rclone stub: $kind failed" >&2; exit 1; fi
 src=$(path "${pos[0]}")
@@ -307,6 +312,7 @@ grep -qx 'hadron-alpha-2026-12-24-1415.dump' "$case_dir/upload-manifest" || fail
 # 11. Stalled catch-up: the bound fires, this run's upload still counts, the
 #     run fails after the promote.
 prepare_case stall-catchup
+touch -d '100 hours ago' "$case_dir/backup/.pg-backup-staged-since"   # past the first 3 h, or it is skipped (#39)
 rc=0; CATCHUP_T=2s RCLONE_STALL=catchup run_backup || rc=$?
 [[ $rc == 124 ]] || fail "stalled catch-up exited $rc, expected 124"
 grep -q '^uploaded: ' "$case_dir/run.log" || fail "no uploaded: line"
@@ -481,6 +487,7 @@ today=$(date -u +%Y-%m-%d)
 #       Sunday); the derived ~1.5 k s bound is cut to what is left.
 owed=303; listed=61   # a weekday (TEST_DOW=3): daily/ only
 prepare_case budget
+touch -d '100 hours ago' "$case_dir/backup/.pg-backup-staged-since"   # so the catch-up runs (#39)
 TEST_DOW=3 TEST_TS=$today-1715 DUMP_KIB=2048 PG_BACKUP_RATE_FLOOR_KIBPS=2 PG_BACKUP_RUN_BUDGET=800s \
   run_env bash "$case_dir/pg-backup.sh" > "$case_dir/run.log" 2>&1 || fail "budget run failed"
 got=$(copy_bound); need_seconds "capped copy bound" "$got"
@@ -524,5 +531,31 @@ rc=0; TEST_DOW=3 TEST_TS=2026-12-24-1915 PG_BACKUP_RUN_BUDGET=300s run_backup ||
 [[ $(catchup_bound) == none ]] || fail "catch-up ran with the budget spent"
 grep -q '^catch-up: skipped' "$case_dir/run.log" || fail "no catch-up: skipped line"
 [[ $(wc -l < "$case_dir/upload-manifest" | tr -d ' ') == "$n_files" ]] || fail "budget-spent run did not upload this run's files"
+
+# 18. The first 3 h after an install (#39): the marker's window ends before
+#     the catch-up's files begin, and rclone refuses such a pair. The catch-up
+#     is skipped with a log line and the run succeeds.
+prepare_case first-run
+run_backup || fail "the first run after an install failed"
+grep -q '^catch-up: skipped (the install marker allows ' "$case_dir/run.log" || fail "no skip line on the first run after an install"
+! grep -qx catchup "$case_dir/rclone-calls" || fail "the catch-up called rclone on the first run after an install"
+[[ $(wc -l < "$case_dir/upload-manifest" | tr -d ' ') == "$n_files" ]] || fail "the first run did not upload its files"
+grep -q '^promoted: daily/' "$case_dir/run.log" || fail "the first run did not promote"
+#     The boundary, on a frozen clock. The call would pass the marker's age
+#     plus 60 s, and that value decides: 10799 s and 10800 s skip, 10801 s
+#     runs (marker 10741 s old), and so does a marker exactly 3 h old.
+now=$(date -u +%s)
+for marker_age in 10739 10740 10741 10800; do
+  prepare_case "marker-$marker_age"
+  touch -d "@$((now - marker_age))" "$case_dir/backup/.pg-backup-staged-since"
+  FROZEN_NOW=$now run_env bash "$case_dir/pg-backup.sh" > "$case_dir/run.log" 2>&1 || fail "run with a marker $marker_age s old failed"
+  if (( marker_age + 60 > 10800 )); then
+    grep -q "^catchup .* --min-age 10800s --max-age $((marker_age + 60))s " "$case_dir/rclone-args" || fail "no catch-up with --max-age $((marker_age + 60))s"
+    grep -q '^catch-up: done' "$case_dir/run.log" || fail "no catch-up: done line"
+  else
+    ! grep -qx catchup "$case_dir/rclone-calls" || fail "the catch-up ran with --max-age $((marker_age + 60))s"
+    grep -q "^catch-up: skipped (the install marker allows files up to $((marker_age + 60))s old" "$case_dir/run.log" || fail "no skip line for $((marker_age + 60))s"
+  fi
+done
 
 echo 'pg-backup tests passed'
