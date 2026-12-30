@@ -73,6 +73,7 @@ CATCHUP_TIMEOUT=${PG_BACKUP_CATCHUP_TIMEOUT:-12m}  # at most; less when the budg
 LIST_TIMEOUT=${PG_BACKUP_LIST_TIMEOUT:-1m}         # one tier listing; under systemd's 90 s stop timeout
 PROMOTE_TIMEOUT=${PG_BACKUP_PROMOTE_TIMEOUT:-3m}   # server-side copy of one run's files
 KILL_AFTER=${PG_BACKUP_KILL_AFTER:-30s}
+CATCHUP_MIN_AGE_S=10800    # 3 h: younger files are the main copy's
 CATCHUP_MAX_AGE_S=172800   # 48 h, under hourly/'s 3 d lifecycle: never re-upload a file whose hourly copy expired
 RCLONE_BOUNDS=(--timeout 2m --contimeout 30s --retries 2 --low-level-retries 5)
 # Upload log (#30, evidence for #27): on the two upload copies only, a
@@ -319,16 +320,23 @@ echo "uploaded: $REMOTE/ (this run: ${TS})"
 # run budget leaves under 30 s for is skipped without failing the
 # run: the next run tries again, and a file that never gets offsite raises
 # the stale alert.
+# In the first 3 h after an install the marker's window ends before the files
+# this step takes begin: nothing can qualify, and rclone refuses a --min-age
+# above its --max-age (#39). It is skipped then, too, decided from the very
+# value the call would pass.
 catchup_rc=0
+catchup_max_age=$(max_age "$CATCHUP_MAX_AGE_S")
 catchup_left=$(( $(budget_left) - reserve ))
 catchup_limit=$(secs "$CATCHUP_TIMEOUT")
 (( catchup_limit > catchup_left )) && catchup_limit=$catchup_left
 if (( catchup_left < 30 )); then
   echo "catch-up: skipped (the run budget leaves ${catchup_left}s); the next run continues"
+elif (( ${catchup_max_age%s} <= CATCHUP_MIN_AGE_S )); then
+  echo "catch-up: skipped (the install marker allows files up to ${catchup_max_age} old, the catch-up takes files over ${CATCHUP_MIN_AGE_S}s old: none can qualify)"
 else
   bounded "${catchup_limit}s" copy "$BACKUP_DIR" "$REMOTE/" \
     --include "*-${HOST}-*.dump" --include "globals-${HOST}-*.sql" \
-    --min-age 3h --max-age "$(max_age "$CATCHUP_MAX_AGE_S")" --transfers 1 --checkers 8 "${UPLOAD_PARALLEL[@]}" "${UPLOAD_LOG[@]}" || catchup_rc=$?
+    --min-age "${CATCHUP_MIN_AGE_S}s" --max-age "$catchup_max_age" --transfers 1 --checkers 8 "${UPLOAD_PARALLEL[@]}" "${UPLOAD_LOG[@]}" || catchup_rc=$?
   if [ "$catchup_rc" = 0 ]; then
     echo "catch-up: done"
   else
