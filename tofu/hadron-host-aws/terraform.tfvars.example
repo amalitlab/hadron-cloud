@@ -1,0 +1,30 @@
+# Copy to terraform.tfvars (gitignored) and edit. Placeholder values only.
+# AWS credentials come from the usual AWS environment (AWS_PROFILE, SSO, ...).
+# Cloudflare (optional, only with cloudflare_zone_id):
+#   export TF_VAR_cloudflare_api_token=...
+
+region = "us-west-2"
+name   = "hadron-host"
+
+# Existing VPC and PUBLIC subnet (route 0.0.0.0/0 -> internet gateway).
+vpc_id    = "vpc-0123456789abcdef0"
+subnet_id = "subnet-0123456789abcdef0"
+
+key_name      = "hadron-admin"
+instance_type = "m7i.large"
+# root_volume_size        = 50
+# swap_size_gib           = 4
+# disable_api_termination = true
+# iam_instance_profile    = "hadron-host-ecr-pull"
+
+ssh_cidrs = ["203.0.113.10/32"]
+# web_cidrs = ["0.0.0.0/0"] # behind the Cloudflare proxy: Cloudflare's IPv4 ranges
+
+# Existing RDS PostgreSQL security group; adds one 5432 rule from this host.
+# rds_security_group_id = "sg-0123456789abcdef0"
+
+# Optional Cloudflare DNS
+# cloudflare_zone_id = "0123456789abcdef0123456789abcdef"
+# portal_hostname    = "portal.example.com"
+# api_hostname       = "api.example.com"
+# cloudflare_proxied = true
